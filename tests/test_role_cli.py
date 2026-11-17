@@ -20,6 +20,7 @@ from typing import Optional
 import pytest
 from click.testing import CliRunner
 
+from rucio.cli import role as cli_role
 from rucio.cli.command import main
 from rucio.common.exception import RoleNotFound
 from rucio.common.utils import generate_uuid
@@ -235,3 +236,38 @@ def test_role_permission_list_detail(rucio_client, root_account, new_role):
     exitcode, out, err = execute_cli(f"rucio role permission list {new_role} --detail")
     assert exitcode == 0, err
     assert f'{scope}:*' in out and '(no scope currently matches)' in out
+
+
+@pytest.mark.parametrize('entry, expected', [
+    ({'role': 'r', 'filters_disabled_by': {}}, ''),
+    ({'role': 'r', 'filters_disabled_by': {'role': ['list_dids']}}, ' (**)'),
+    # the filters disabled for every role or every account are not the role's own
+    ({'role': 'r', 'filters_disabled_by': {'all_roles': ['list_dids'], 'all_accounts': ['list_scopes']}}, ''),
+    # a server which does not tell
+    ({'role': 'r'}, ''),
+])
+def test_format_policy_marks(entry, expected):
+    """CLI (ROLE): A role whose own definition in the policy package disables filters is marked (**)."""
+    assert cli_role.format_policy_marks(entry) == expected
+
+
+FILTERS = ["(**) Some listing filters are disabled for this role by the policy package."]
+ALL_ROLES = "The policy package disables some listing filters for every role"
+ALL_ACCOUNTS = "for every account, even those holding no role"
+
+
+@pytest.mark.parametrize('entries, detailed, expected', [
+    ([{'role': 'r', 'filters_disabled_by': {}}], False, []),
+    ([{'role': 'r', 'filters_disabled_by': {'role': ['list_dids']}}], False, ["(**) Some listing filters are disabled for this role by the policy package."]),
+    ([{'role': 'r', 'filters_disabled_by': {'all_roles': ['list_dids']}}], False, [f"{ALL_ROLES}."]),
+    ([{'role': 'r', 'filters_disabled_by': {'all_accounts': ['list_dids']}}], False, [f"The policy package disables some listing filters {ALL_ACCOUNTS}."]),
+    ([{'role': 'r', 'filters_disabled_by': {'role': ['list_dids'], 'all_roles': ['list_dids'], 'all_accounts': ['list_scopes']}}], False,
+     FILTERS + [f"{ALL_ROLES} and {ALL_ACCOUNTS}."]),
+    # in details, the filters are named
+    ([{'role': 'r', 'filters_disabled_by': {'role': ['list_scopes', 'list_dids'], 'all_roles': ['list_content'], 'all_accounts': ['list_replicas']}}], True,
+     FILTERS + ["     list_dids, list_scopes", f"{ALL_ROLES} (list_content) and {ALL_ACCOUNTS} (list_replicas)."]),
+])
+def test_policy_footnotes(monkeypatch, entries, detailed, expected):
+    """CLI (ROLE): The footnotes explain only the marks shown, tell the filters disabled for every role or every account, and name the filters in details."""
+    monkeypatch.setattr(cli_role, 'terminal_width', lambda: 200)
+    assert cli_role.policy_footnotes(entries, detailed=detailed) == expected
