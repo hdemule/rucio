@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from sqlalchemy.orm import Session
 
     from rucio.common.types import InternalAccount, InternalScope
+    from rucio.core.permission.generic import MetadataKeyFilter
 
 LOGGER = logging.getLogger('policy')
 
@@ -420,7 +421,8 @@ def is_listing_filtered(issuer: "InternalAccount", action: str, *, session: "Ses
     return _get_policy_function(issuer.vo, 'is_listing_filtered')(issuer, action, session=session)
 
 
-def did_filter(issuer: "InternalAccount", action: str, *, session: "Session") -> "Callable[[Optional[InternalScope], Optional[str]], bool]":
+def did_filter(issuer: "InternalAccount", action: str, *, session: "Session",
+               metadata_visibility: bool = True) -> "Callable[[Optional[InternalScope], Optional[str]], bool]":
     """
     Build a callable telling whether an account may see a DID, or without a name a scope, see
     :func:`rucio.core.permission.generic.did_filter`.
@@ -428,8 +430,21 @@ def did_filter(issuer: "InternalAccount", action: str, *, session: "Session") ->
     :param issuer: The account the listing is made for.
     :param action: The filter of the listing, e.g. 'list_dids'.
     :param session: The database session.
+    :param metadata_visibility: Whether a metadata permission making a DID visible grants it, False for the listings
+                                returning the data of the DIDs, e.g. the PFNs of their replicas.
     """
-    return _get_policy_function(issuer.vo, 'did_filter')(issuer, action, session=session)
+    return _get_policy_function(issuer.vo, 'did_filter')(issuer, action, session=session, metadata_visibility=metadata_visibility)
+
+
+def metadata_key_filter(issuer: "InternalAccount", *, session: "Session") -> "MetadataKeyFilter":
+    """
+    Build the filter hiding from the DIDs an account sees the metadata keys it may not read, see
+    :func:`rucio.core.permission.generic.metadata_key_filter`.
+
+    :param issuer: The account the listing is made for.
+    :param session: The database session.
+    """
+    return _get_policy_function(issuer.vo, 'metadata_key_filter')(issuer, session=session)
 
 
 def scope_filter(issuer: "InternalAccount", action: str, *, session: "Session") -> "Callable[[Optional[InternalScope]], bool]":
@@ -463,7 +478,7 @@ def filter_scopes(items: "Iterable[dict[str, Any]]", issuer: "InternalAccount", 
 
 
 def filter_dids(items: "Iterable[dict[str, Any]]", issuer: "InternalAccount", action: str, *, session: "Session",
-                scope_keyword: str = "scope", name_keyword: str = "name") -> "Iterator[dict[str, Any]]":
+                metadata_visibility: bool = True, scope_keyword: str = "scope", name_keyword: str = "name") -> "Iterator[dict[str, Any]]":
     """
     Yield the items whose DID the account may see, see :func:`did_filter`.
 
@@ -471,10 +486,29 @@ def filter_dids(items: "Iterable[dict[str, Any]]", issuer: "InternalAccount", ac
     :param issuer: The account the listing is made for.
     :param action: The filter of the listing, e.g. 'list_dids'.
     :param session: The database session.
+    :param metadata_visibility: Whether a metadata permission making a DID visible grants it, False for the listings
+                                returning the data of the DIDs, e.g. the PFNs of their replicas.
     :param scope_keyword: The key of the scope in the items.
     :param name_keyword: The key of the name in the items.
     """
-    can_access = did_filter(issuer, action, session=session)
+    can_access = did_filter(issuer, action, session=session, metadata_visibility=metadata_visibility)
     for item in items:
         if can_access(item.get(scope_keyword), item.get(name_keyword)):
             yield item
+
+
+def filter_metadata_keys(items: "Iterable[dict[str, Any]]", issuer: "InternalAccount", *, session: "Session", scope_keyword: str = "scope",
+                         name_keyword: str = "name") -> "Iterator[dict[str, Any]]":
+    """
+    Yield the items standing for DIDs, each with only the metadata keys the account may read, see :func:`metadata_key_filter`.
+    The DIDs themselves are filtered beforehand, with :func:`filter_dids`.
+
+    :param items: The items, each with the scope and the name of its DID under `scope_keyword` and `name_keyword`.
+    :param issuer: The account the listing is made for.
+    :param session: The database session.
+    :param scope_keyword: The key of the scope in the items.
+    :param name_keyword: The key of the name in the items.
+    """
+    key_filter = metadata_key_filter(issuer, session=session)
+    for item in items:
+        yield key_filter.project_item(item, scope_keyword=scope_keyword, name_keyword=name_keyword)
