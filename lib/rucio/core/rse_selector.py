@@ -49,6 +49,9 @@ class RSESelector:
         :param session:               DB Session in use.
         :raises:                      InvalidRuleWeight, InsufficientAccountLimit, InsufficientTargetRSEs
         """
+        # imported here to avoid a circular import: the role module loads the policy package, which imports the rule module, which imports this one
+        from rucio.core import role as core_role
+
         self.account = account
         self.rses = []  # [{'rse_id':, 'weight':, 'staging_area'}]
         self.copies = copies
@@ -80,7 +83,11 @@ class RSESelector:
             raise InsufficientTargetRSEs('Target RSE set not sufficient for number of copies. (%s copies requested, RSE set size %s)' % (self.copies, len(self.rses)))
 
         rses_with_enough_quota = []
-        if has_account_attribute(account=account, key='admin', session=session) or ignore_account_limit:
+        use_roles = core_role.is_rbac_enabled()
+        # admins are exempt from quotas: the accounts with the 'admin' attribute, and with RBAC, root and the holders of the admin role
+        is_admin = has_account_attribute(account=account, key='admin', session=session)\
+            or (use_roles and (account.external == 'root' or core_role.has_account_admin_role(account=account, session=session)))
+        if is_admin or ignore_account_limit:
             for rse in self.rses:
                 rse['quota_left'] = float('inf')
                 rse['space_left'] = float('inf')
@@ -88,6 +95,7 @@ class RSESelector:
         else:
             global_quota_limit = get_global_account_limit(account=account, session=session)
             all_rse_usages = {usage['rse_id']: usage['bytes'] for usage in get_all_rse_usages_per_account(account=account, session=session)}
+            role_quota_grants = core_role.list_account_rse_quota_grants(account=account, session=session) if use_roles else []
             for rse in self.rses:
                 if rse['mock_rse']:
                     rse['quota_left'] = float('inf')
@@ -121,6 +129,16 @@ class RSESelector:
                                 break
                             else:
                                 rse['global_quota_left'][rse_expression] = global_quota_left
+
+                    # the quotas of the account's roles add to its account limits, never reducing them: the one leaving the most space is taken
+                    role_quota_left = core_role.rse_quota_left(role_quota_grants, rse['rse_id'], all_rse_usages)
+                    if role_quota_left is not None:
+                        role_space_left = min([role_quota_left[0], *role_quota_left[1].values()])
+                        account_space_left = min([local_quota_left, *rse['global_quota_left'].values()]) if all_global_quota_enough else 0
+                        if role_space_left > max(account_space_left, 0):
+                            local_quota_left, rse['global_quota_left'] = role_quota_left
+                            all_global_quota_enough = True
+
                     if local_quota_left > 0 and all_global_quota_enough:
                         rse['quota_left'] = local_quota_left
                         space_limit = get_rse_limits(name='MaxSpaceAvailable', rse_id=rse['rse_id'], session=session).get('MaxSpaceAvailable')
