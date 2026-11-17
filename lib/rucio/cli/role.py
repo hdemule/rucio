@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import click
 
-from rucio.common.exception import RoleAssignmentDisabled, RoleInUse, RoleLocked, RolePermissionNotFound
+from rucio.common.exception import AccessDenied, RoleAssignmentDisabled, RoleInUse, RoleLocked, RolePermissionNotFound
 from rucio.common.utils import str_to_date
 
 if TYPE_CHECKING:
@@ -57,6 +57,90 @@ def format_operations(operations: "Iterable[str]") -> str:
         letter if operation.value in granted else '-'
         for operation, letter in OPERATION_LETTERS.items()
     )
+
+
+class PolicyMark(NamedTuple):
+    """A way the policy package customises a role, marked next to its name, see :func:`format_policy_marks`."""
+    mark: str
+    # explains the mark under the output, see :func:`policy_footnotes`
+    footnote: str
+    # whether it applies to a role, as listed by the server
+    applies: "Callable[[Mapping[str, Any]], bool]"
+    # what it customises in a role, listed under the footnote when asked for details, None if there is nothing to list
+    details: "Optional[Callable[[Mapping[str, Any]], Iterable[str]]]" = None
+
+
+def _own_disabled_filters(entry: "Mapping[str, Any]") -> list[str]:
+    """The filters the policy package disables in its definition of a role, as listed by the server."""
+    return (entry.get('filters_disabled_by') or {}).get('role') or []
+
+
+# The ways the policy package customises a role, in the order their marks are rendered. A server which does not tell,
+# e.g. an older one, shows none.
+POLICY_MARKS: tuple[PolicyMark, ...] = (
+    PolicyMark('**', "Some listing filters are disabled for this role by the policy package.",
+               lambda entry: bool(_own_disabled_filters(entry)), _own_disabled_filters),
+)
+
+# Where the filters the policy package disables beyond the definitions of the roles apply, see :func:`_instance_wide_filters`.
+INSTANCE_WIDE_FILTERS: dict[str, str] = {
+    'all_roles': "for every role",
+    'all_accounts': "for every account, even those holding no role",
+}
+
+
+def format_policy_marks(entry: "Mapping[str, Any]") -> str:
+    """
+    Mark how the policy package customises a role, to put next to its name, e.g. ' (**)', '' if it does not.
+
+    :param entry: The role, as listed by the server.
+    """
+    marks = [mark.mark for mark in POLICY_MARKS if mark.applies(entry)]
+    return f" ({' '.join(marks)})" if marks else ''
+
+
+def _instance_wide_filters(entries: "Iterable[Mapping[str, Any]]", detailed: bool) -> Optional[str]:
+    """
+    The sentence telling that the policy package disables filters for every role or every account, None if it does not.
+
+    :param detailed: Whether to name the filters, e.g. 'for every role (list_dids, list_scopes)'.
+    """
+    filters: dict[str, set[str]] = {}
+    for entry in entries:
+        for source, names in (entry.get('filters_disabled_by') or {}).items():
+            if source in INSTANCE_WIDE_FILTERS and names:
+                filters.setdefault(source, set()).update(names)
+    scopes = [text + (f" ({', '.join(sorted(filters[source]))})" if detailed else '') for source, text in INSTANCE_WIDE_FILTERS.items() if source in filters]
+    return f"The policy package disables some listing filters {' and '.join(scopes)}." if scopes else None
+
+
+def policy_footnotes(entries: "Iterable[Mapping[str, Any]]", detailed: bool = False) -> list[str]:
+    """
+    Explain the marks of :func:`format_policy_marks` under the output, e.g.
+
+        (**) Some listing filters are disabled for this role by the policy package.
+        The policy package disables some listing filters for every role.
+
+    Only the marks shown are explained, and the filters the policy package disables beyond the definitions of the
+    roles, for every role or every account, are told only if it does.
+
+    :param entries: The roles, as listed by the server.
+    :param detailed: Whether to also tell what the policy package customises, e.g. name the filters disabled, as for a single role.
+    :returns: The lines, wrapped to the terminal, none if there is nothing to tell.
+    """
+    entries = list(entries)
+    shown = [mark for mark in POLICY_MARKS if any(mark.applies(entry) for entry in entries)]
+    width = max(len(mark.mark) for mark in POLICY_MARKS) + 3
+    lines = []
+    for mark in shown:
+        lines.extend(textwrap.wrap(f"({mark.mark})".ljust(width) + mark.footnote, terminal_width(), subsequent_indent=' ' * width))
+        if detailed and mark.details is not None:
+            details = sorted({detail for entry in entries if mark.applies(entry) for detail in mark.details(entry)})
+            lines.extend(textwrap.wrap(', '.join(details), terminal_width(), initial_indent=' ' * width, subsequent_indent=' ' * width))
+    instance_wide = _instance_wide_filters(entries, detailed)
+    if instance_wide is not None:
+        lines.extend(textwrap.wrap(instance_wide, terminal_width()))
+    return lines
 
 
 TREE_BRANCH = "|-- "
@@ -531,13 +615,17 @@ def _fill(text: str) -> str:
     return textwrap.fill(text, terminal_width())
 
 
-def _role_label(role_name: str, reserved: bool, emphasized: bool = False) -> str:
-    """The name of a role, in bold if `emphasized`, tagged with `RESERVED_ROLE_TAG` if it is reserved."""
+def _role_label(role_name: str, reserved: bool, emphasized: bool = False, marks: str = '') -> str:
+    """
+    The name of a role, in bold if `emphasized`, tagged with `RESERVED_ROLE_TAG` if it is reserved.
+
+    :param marks: How the policy package customises the role, see :func:`format_policy_marks`.
+    """
     name = click.style(role_name, bold=True) if emphasized else role_name
-    return f"{name} {RESERVED_ROLE_TAG}" if reserved else name
+    return (f"{name} {RESERVED_ROLE_TAG}" if reserved else name) + marks
 
 
-def _role_card(role_name: str, reserved: bool, properties: "Sequence[tuple[str, str]]", description: Optional[str]) -> str:
+def _role_card(role_name: str, reserved: bool, properties: "Sequence[tuple[str, str]]", description: Optional[str], marks: str = '') -> str:
     """
     A role as the first cell of a row of a `--detail` table, its name emphasized, its properties and its description below it:
 
@@ -548,9 +636,10 @@ def _role_card(role_name: str, reserved: bool, properties: "Sequence[tuple[str, 
         Reads the DIDs of scope physics.
 
     :param properties: The properties, as their label and value, e.g. ('assignable', 'True').
+    :param marks: How the policy package customises the role, see :func:`format_policy_marks`.
     """
     label_width = max(len(label) for label, _ in properties) + 1
-    lines = [_role_label(role_name, reserved, emphasized=True)]
+    lines = [_role_label(role_name, reserved, emphasized=True, marks=marks)]
     lines.extend(f"{(label + ':').ljust(label_width)} {value}" for label, value in properties)
     if description:
         lines.extend(['', description])
@@ -610,21 +699,25 @@ def list_(ctx: click.Context, detail: bool) -> None:
     roles = ctx.obj.client.list_roles()
     if not detail:
         rows = [
-            [_role_label(entry['role'], bool(entry.get('reserved'))), str(entry.get('assignable')), str(entry.get('locked')), entry.get('description') or '-']
+            [_role_label(entry['role'], bool(entry.get('reserved')), marks=format_policy_marks(entry)), str(entry.get('assignable')), str(entry.get('locked')), entry.get('description') or '-']
             for entry in roles
         ]
-        echo_fitted(ctx, format_table([(["ROLE", "ASSIGNABLE", "LOCKED", "DESCRIPTION"], rows)], {0: IDENTIFIER_COLUMN, 3: TEXT_COLUMN}))
+        table = format_table([(["ROLE", "ASSIGNABLE", "LOCKED", "DESCRIPTION"], rows)], {0: IDENTIFIER_COLUMN, 3: TEXT_COLUMN})
+        echo_fitted(ctx, '\n'.join([table, *policy_footnotes(roles)]))
         return
 
     rows = [
-        [_role_card(entry['role'], bool(entry.get('reserved')), [('assignable', str(entry.get('assignable'))), ('locked', str(entry.get('locked')))], entry.get('description')), '']
+        [_role_card(entry['role'], bool(entry.get('reserved')),
+                    [('assignable', str(entry.get('assignable'))), ('locked', str(entry.get('locked')))],
+                    entry.get('description'), marks=format_policy_marks(entry)), '']
         for entry in roles
     ]
     permissions = _role_permissions([
         (entry['role'], bool(entry.get('reserved')), [] if entry.get('reserved') else ctx.obj.client.list_role_permissions(entry['role']))
         for entry in roles
     ])
-    echo_fitted(ctx, format_table([(["ROLE", "PERMISSIONS"], rows)], {0: ROLE_COLUMN, 1: PERMISSIONS_COLUMN}, fitted={1: permissions}))
+    table = format_table([(["ROLE", "PERMISSIONS"], rows)], {0: ROLE_COLUMN, 1: PERMISSIONS_COLUMN}, fitted={1: permissions})
+    echo_fitted(ctx, '\n'.join([table, *policy_footnotes(roles)]))
 
 
 @role.command("add")
@@ -744,23 +837,25 @@ def account_list(ctx: click.Context, account_name: Optional[str], role_name: Opt
     title = _fill(f"Roles for account '{rbac['account']}':")
     if not detail:
         rows = [
-            [_role_label(entry['role'], bool(entry.get('reserved'))), _format_date(entry.get('activates_at')), _format_date(entry.get('expires_at'))]
+            [_role_label(entry['role'], bool(entry.get('reserved')), marks=format_policy_marks(entry)), _format_date(entry.get('activates_at')), _format_date(entry.get('expires_at'))]
             for entry in rbac['roles']
         ]
         table = format_table([(["ROLE", "ACTIVATES AT", "EXPIRES AT"], rows)], {0: IDENTIFIER_COLUMN, 1: DATE_COLUMN, 2: DATE_COLUMN})
-        echo_fitted(ctx, f"{title}\n{table}")
+        echo_fitted(ctx, '\n'.join([title, table, *policy_footnotes(rbac['roles'])]))
         return
 
     permissions_by_role: dict[str, list[dict[str, Any]]] = {}
     for permission in rbac['permissions']:
         permissions_by_role.setdefault(permission['role'], []).append(permission)
     rows = [
-        [_role_card(entry['role'], bool(entry.get('reserved')), [('from', _format_date(entry.get('activates_at'))), ('until', _format_date(entry.get('expires_at')))], entry.get('description')), '']
+        [_role_card(entry['role'], bool(entry.get('reserved')),
+                    [('from', _format_date(entry.get('activates_at'))), ('until', _format_date(entry.get('expires_at')))],
+                    entry.get('description'), marks=format_policy_marks(entry)), '']
         for entry in rbac['roles']
     ]
     permissions = _role_permissions([(entry['role'], bool(entry.get('reserved')), permissions_by_role.get(entry['role'], [])) for entry in rbac['roles']])
     table = format_table([(["ROLE", "PERMISSIONS"], rows)], {0: ROLE_COLUMN, 1: PERMISSIONS_COLUMN}, fitted={1: permissions})
-    echo_fitted(ctx, f"{title}\n{table}")
+    echo_fitted(ctx, '\n'.join([title, table, *policy_footnotes(rbac['roles'])]))
 
 
 @account.command("add")
@@ -844,11 +939,28 @@ def permission_list(ctx: click.Context, role_name: str, detail: bool) -> None:
         did_rows.append([permission_type, cell, operations])
 
     sections = [(["TYPE", "IDENTIFIER", "OPERATION(S)"], did_rows)] if did_rows else []
+    entry = _role_entry(ctx, role_name, ctx.obj.client.list_account_roles(use_issuer_account=True)['roles'])
+    entries = [entry] if entry is not None else []
+    marks = format_policy_marks(entry) if entry is not None else ''
     if not sections:
-        click.echo(f"No permission associated with role '{role_name}'.")
+        click.echo('\n'.join([_fill(f"No permission associated with role '{role_name}'{marks}."), *policy_footnotes(entries, detailed=True)]))
         return
-    output = [_fill(f"Permissions associated with role '{role_name}':"), format_table(sections, {1: IDENTIFIER_COLUMN, 2: PARAMETER_COLUMN})]
-    echo_fitted(ctx, '\n'.join(output))
+    output = [_fill(f"Permissions associated with role '{role_name}'{marks}:"), format_table(sections, {1: IDENTIFIER_COLUMN, 2: PARAMETER_COLUMN})]
+    echo_fitted(ctx, '\n'.join([*output, *policy_footnotes(entries, detailed=True)]))
+
+
+def _role_entry(ctx: click.Context, role_name: str, held: "Iterable[Mapping[str, Any]]") -> "Optional[Mapping[str, Any]]":
+    """
+    The role as listed by the server, to tell how the policy package customises it: among the roles the account holds
+    if it is one of them, among every role otherwise. None if the account may not list every role.
+    """
+    entry = next((entry for entry in held if entry['role'] == role_name), None)
+    if entry is not None:
+        return entry
+    try:
+        return next((entry for entry in ctx.obj.client.list_roles() if entry['role'] == role_name), None)
+    except AccessDenied:
+        return None
 
 
 # --- DIDs -------------------------------------------------------------------------------------

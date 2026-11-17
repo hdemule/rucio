@@ -113,6 +113,26 @@ class RoleList(ErrorHandlingMethodView):
                       locked:
                         description: "Whether the role can only be altered or deleted with `force`."
                         type: boolean
+                      filters_disabled_by:
+                        description: |
+                          The listing filters the policy package disables for the holders of the role, sorted, by where they
+                          come from: `role` for its definition of the role, `all_roles` for every account holding a role,
+                          `all_accounts` for every account, even one holding no role. A source disabling none is left out:
+                          empty if it disables none, and for a reserved role.
+                        type: object
+                        properties:
+                          role:
+                            type: array
+                            items:
+                              type: string
+                          all_roles:
+                            type: array
+                            items:
+                              type: string
+                          all_accounts:
+                            type: array
+                            items:
+                              type: string
           401:
             description: "Invalid Auth Token"
           403:
@@ -892,6 +912,13 @@ class AccountRoles(ErrorHandlingMethodView):
                             type: string
                             format: date-time
                             nullable: true
+                          filters_disabled_by:
+                            description: "The listing filters the policy package disables for the holders of the role, by where they come from, as when listing the roles."
+                            type: object
+                            additionalProperties:
+                              type: array
+                              items:
+                                type: string
                     permissions:
                       description: "With `detail`: the permissions of the roles, each with its `role`, as the permissions of a role are listed."
                       type: array

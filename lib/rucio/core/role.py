@@ -241,6 +241,31 @@ def _role_not_assignable(role: str, session: "Session") -> bool:
     return session.execute(stmt).scalar_one_or_none() is False
 
 
+def _disabled_filters(role: str) -> frozenset[str]:
+    """The filters the policy package disables in the definition of a role, see :func:`is_filter_disabled`. Empty for a reserved role, which it cannot define."""
+    if is_role_reserved(role):
+        return frozenset()
+    return frozenset(permission.get_roles().get(role, {}).get('disable_filters', ()))
+
+
+def _filters_disabled_by(role: str) -> dict[str, list[str]]:
+    """
+    Tell the filters the policy package disables for the holders of a role, see :func:`is_filter_disabled`, sorted, by
+    where they come from: 'role' for the definition of the role, 'all_roles' for every account holding a role,
+    'all_accounts' for every account. A source which disables none is left out.
+
+    A reserved role is given none, as it is managed by Rucio. A locked role is concerned all the same, the filters not being synchronised.
+    """
+    if is_role_reserved(role):
+        return {}
+    sources = (
+        ('role', _disabled_filters(role)),
+        ('all_roles', permission.get_disabled_filters_for_all_roles()),
+        ('all_accounts', permission.get_disabled_filters_for_all_accounts()),
+    )
+    return {source: sorted(filters) for source, filters in sources if filters}
+
+
 # ----------------------------------------------------------------------------------------------
 # Roles
 # ----------------------------------------------------------------------------------------------
@@ -252,11 +277,13 @@ def is_role_reserved(role: str) -> bool:
 
 def list_roles(session: "Session") -> list[dict[str, Any]]:
     """
-    List all roles defined in the system, together with their description, assignable, locked and reserved state.
+    List all roles defined in the system, together with their description, assignable, locked and reserved state,
+    and `filters_disabled_by`: the filters the policy package disables for their holders, by where they come from, see :func:`_filters_disabled_by`.
     """
     stmt = select(models.Roles.role, models.Roles.description, models.Roles.assignable, models.Roles.locked).order_by(models.Roles.role)
     return [
-        {"role": role, "description": description, "assignable": assignable, "locked": locked, "reserved": is_role_reserved(role)}
+        {"role": role, "description": description, "assignable": assignable, "locked": locked, "reserved": is_role_reserved(role),
+         "filters_disabled_by": _filters_disabled_by(role)}
         for role, description, assignable, locked in session.execute(stmt).all()
     ]
 
@@ -399,7 +426,8 @@ def _remove_accounts_from_role(role: str, *, session: "Session") -> int:
 
 def list_account_roles(account: "InternalAccount", session: "Session") -> list[dict[str, Any]]:
     """
-    List the roles assigned to an account, together with their activation and expiry dates, description and reserved state.
+    List the roles assigned to an account, together with their activation and expiry dates, description and reserved state,
+    and `filters_disabled_by`, as :func:`list_roles` does.
 
     An `expires_at` of None means that the assignment does not expire. An assignment whose `activates_at`
     is in the future is listed, although it does not grant the role yet.
@@ -411,7 +439,8 @@ def list_account_roles(account: "InternalAccount", session: "Session") -> list[d
         .order_by(models.AccountRoleAssociation.role)
     )
     return [
-        {"role": role, "activates_at": activates_at, "expires_at": expires_at, "description": description, "reserved": is_role_reserved(role)}
+        {"role": role, "activates_at": activates_at, "expires_at": expires_at, "description": description, "reserved": is_role_reserved(role),
+         "filters_disabled_by": _filters_disabled_by(role)}
         for role, activates_at, expires_at, description in session.execute(stmt).all()
     ]
 
@@ -1167,6 +1196,49 @@ def has_any_scope_prefix_access(account: "InternalAccount", scope: "InternalScop
     :returns: True if the account's roles grant the operation on some DIDs of the scope.
     """
     return DidAccess(account, session=session).grants_some_did(scope, operation)
+
+
+def is_filter_disabled(account: "InternalAccount", filter_name: str, *, session: "Session") -> bool:
+    """
+    Tell whether the policy package disables a filter for the account.
+
+    Filtering is the default: a filter is only disabled if the policy package of the instance
+    lists it, from the most general to the most specific, in:
+
+    - its `disable_filters_for_all_accounts`: for every account regardless of its roles,
+      even for an account holding no role at all;
+    - its `disable_filters_for_all_roles`: for every account holding at least one role;
+    - the 'disable_filters' of a role: for every account holding that role.
+
+    An account only holds a role through an assignment which is active. A reserved role
+    never disables a filter, since the policy package cannot define it. The filters are documented
+    in the role module of the policy package.
+
+    Whether RBAC is enabled is not looked at, see :func:`is_rbac_enabled`: without RBAC, the caller does not filter at all.
+
+    :param account: The account the listing is filtered for.
+    :param filter_name: The name of the filter, e.g. 'list_scopes'.
+    :param session: The database session.
+    :returns: True if the listing must not be filtered for the account.
+    """
+    if filter_name in permission.get_disabled_filters_for_all_accounts():
+        return True
+
+    if filter_name in permission.get_disabled_filters_for_all_roles():
+        # any role disables the filter, so there is no need to look at the role definitions
+        role_disables_filter = models.AccountRoleAssociation.role.not_in(list(RESERVED_ROLES))
+    else:
+        roles = [role for role in permission.get_roles() if filter_name in _disabled_filters(role)]
+        if not roles:
+            return False
+        role_disables_filter = models.AccountRoleAssociation.role.in_(roles)
+
+    stmt = select(models.AccountRoleAssociation.role).where(
+        models.AccountRoleAssociation.account == account,
+        role_disables_filter,
+        _assignment_active(),
+    )
+    return session.execute(stmt).first() is not None
 
 
 # ----------------------------------------------------------------------------------------------
