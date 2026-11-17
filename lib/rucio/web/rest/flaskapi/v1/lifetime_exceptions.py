@@ -87,11 +87,11 @@ class LifetimeException(ErrorHandlingMethodView):
             description: "Not acceptable"
         """
         try:
-            def generate(vo):
-                for exception in list_exceptions(vo=vo):
+            def generate(issuer, vo):
+                for exception in list_exceptions(issuer=issuer, vo=vo):
                     yield dumps(exception, cls=APIEncoder) + '\n'
 
-            return try_stream(generate(vo=request.environ['vo']))
+            return try_stream(generate(issuer=request.environ['issuer'], vo=request.environ['vo']))
         except LifetimeExceptionNotFound as error:
             return generate_http_error_flask(404, error)
 
@@ -232,11 +232,11 @@ class LifetimeExceptionId(ErrorHandlingMethodView):
             description: "Not acceptable"
         """
         try:
-            def generate(vo):
-                for exception in list_exceptions(exception_id, vo=vo):
+            def generate(issuer, vo):
+                for exception in list_exceptions(issuer=issuer, exception_id=exception_id, vo=vo):
                     yield dumps(exception, cls=APIEncoder) + '\n'
 
-            return try_stream(generate(vo=request.environ['vo']))
+            return try_stream(generate(issuer=request.environ['issuer'], vo=request.environ['vo']))
         except LifetimeExceptionNotFound as error:
             return generate_http_error_flask(404, error)
 
