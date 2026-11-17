@@ -13,16 +13,19 @@
 # limitations under the License.
 
 import logging
+import sys
+import types
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
 from rucio.common.constants import ADMIN_ROLE, RBAC_WARNING_HEADER
 from rucio.common.exception import (
     AccessDenied,
     AccountNotFound,
     Duplicate,
+    ErrorLoadingPolicyPackage,
     InputValidationError,
     RoleAssignmentDisabled,
     RoleAssignmentNotFound,
@@ -42,7 +45,7 @@ from rucio.db.sqla.constants import DidOperationType, IdentityType, RolePermissi
 from rucio.gateway import role as gw_role
 from rucio.tests.common import auth, headers, loginhdr, vohdr
 
-pytestmark = pytest.mark.noparallel(reason='alters the roles shared by the whole instance')
+pytestmark = pytest.mark.noparallel(reason='synchronises the roles shared by the whole instance with a policy package')
 
 RESERVED_ROLE_DESCRIPTION = 'Reserved for testing.'
 
@@ -428,10 +431,283 @@ def test_has_account_active_role(reserved_role, db_session, root_account, activa
         core_role.delete_account_role(root_account, reserved_role, force=True, session=db_session)
 
 
+def _policy_package_roles(session):
+    """The roles currently known to Rucio, so that a synchronisation leaves the other roles alone."""
+    return {entry['role']: {'description': entry['description']} for entry in core_role.list_roles(session=session)}
+
+
+@pytest.fixture
+def role_factory(db_session):
+    """
+    Name roles for the test, added unless `add` is False, and remove them afterwards with their permissions and account assignments.
+
+    Request it after the accounts of the test: its cleaning ends the transaction of the test, which may still hold
+    uncommitted changes to their assignments, before they are removed.
+    """
+    roles = []
+
+    def make(add=True, **kwargs):
+        role = 'policy-%s' % generate_uuid()
+        roles.append(role)
+        if add:
+            core_role.add_role(role, **{'locked': False, **kwargs}, session=db_session)
+        return role
+
+    yield make
+    # a failing test may leave the transaction aborted, which would make the cleaning fail too
+    db_session.rollback()
+    db_session.execute(delete(models.AccountRoleAssociation).where(models.AccountRoleAssociation.role.in_(roles)))
+    db_session.execute(delete(models.Roles).where(models.Roles.role.in_(roles)))
+    db_session.commit()
+
+
+@pytest.mark.parametrize('dry_run', [False, True])
+def test_sync_roles_from_policy_package(random_account, role_factory, db_session, monkeypatch, dry_run):
+    """
+    ROLE (CORE): Synchronising with the policy package creates the roles it defines, updates the description of the unlocked ones,
+    deletes the unlocked ones it does not define with their permissions and assignments, and leaves the locked ones alone;
+    a dry run only reports it.
+    """
+    created, updated, unchanged, deleted = role_factory(add=False), role_factory(description='before'), role_factory(description='same'), role_factory()
+    locked_defined, locked_undefined = role_factory(description='locked', locked=True), role_factory(locked=True)
+    core_role.add_account_role(random_account, deleted, session=db_session)
+    core_role.add_role_permission(deleted, RolePermissionType.DID, {'did_pattern': 'mock:sync*', 'operations': ['read']}, session=db_session)
+    roles = _policy_package_roles(db_session)
+    del roles[deleted], roles[locked_undefined]
+    roles.update({created: {'description': 'new'}, updated: {'description': 'after'}, locked_defined: {'description': 'changed'}})
+    monkeypatch.setattr(core_role.permission, 'get_roles', lambda: roles)
+
+    report = core_role.sync_roles_from_policy_package(dry_run=dry_run, session=db_session)
+
+    assert report['dry_run'] is dry_run
+    assert (report['created'], report['deleted']) == ([created], [deleted])
+    assert report['updated'] == [{'role': updated, 'previous_description': 'before', 'description': 'after'}]
+    assert unchanged in report['unchanged'] and {locked_defined, locked_undefined} <= set(report['locked'])
+    assert report['summary']
+
+    descriptions = {entry['role']: entry['description'] for entry in core_role.list_roles(session=db_session)}
+    assert (descriptions[unchanged], descriptions[locked_defined]) == ('same', 'locked') and locked_undefined in descriptions
+    permissions = db_session.execute(select(models.RoleDidPermissionAssociation).where(models.RoleDidPermissionAssociation.role == deleted)).all()
+    if dry_run:
+        assert created not in descriptions and descriptions[updated] == 'before'
+        assert _held_roles(random_account, db_session) == {deleted} and permissions
+    else:
+        created_role = _get_role(created, db_session)
+        assert descriptions[updated] == 'after' and (created_role['description'], created_role['assignable'], created_role['locked']) == ('new', True, False)
+        assert deleted not in descriptions and _held_roles(random_account, db_session) == set() and not permissions
+
+
+@pytest.mark.parametrize('dry_run', [False, True])
+def test_sync_roles_from_policy_package_reserved_role(reserved_role, db_session, monkeypatch, dry_run):
+    """ROLE (CORE): Synchronising with a policy package which redefines a reserved role leaves it untouched."""
+    before = _get_role(reserved_role, db_session)
+    roles = _policy_package_roles(db_session)
+    roles[reserved_role] = {'description': 'redefined by the policy package'}
+    monkeypatch.setattr(core_role.permission, 'get_roles', lambda: roles)
+
+    assert reserved_role in core_role.sync_roles_from_policy_package(dry_run=dry_run, session=db_session)['reserved']
+    assert _get_role(reserved_role, db_session) == before
+
+
+@pytest.mark.parametrize('dry_run', [False, True])
+def test_sync_roles_from_policy_package_missing_reserved_role(reserved_role, db_session, monkeypatch, dry_run):
+    """ROLE (CORE): Synchronising with a policy package which does not define a reserved role keeps it."""
+    roles = _policy_package_roles(db_session)
+    roles.pop(reserved_role)
+    monkeypatch.setattr(core_role.permission, 'get_roles', lambda: roles)
+
+    assert reserved_role in core_role.sync_roles_from_policy_package(dry_run=dry_run, session=db_session)['reserved']
+    assert _get_role(reserved_role, db_session)
+
+
+@pytest.mark.parametrize('dry_run', [False, True])
+@pytest.mark.parametrize('as_list', [False, True])
+def test_sync_account_roles_from_idp(random_account, role_factory, db_session, dry_run, as_list):
+    """ROLE (CORE): Synchronising with an IdP removes the expired and the unsupplied assignments, assigns the new roles and updates the expiry dates; a dry run only reports it."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+    expired, unsupplied, updated, unchanged, added = (role_factory() for _ in range(5))
+    unknown = role_factory(add=False)
+    _assign_expired(random_account, expired, db_session)
+    core_role.add_account_role(random_account, unsupplied, session=db_session)
+    core_role.add_account_role(random_account, updated, expires_at=now + timedelta(days=1), session=db_session)
+    core_role.add_account_role(random_account, unchanged, session=db_session)
+    before = core_role.list_account_roles(random_account, session=db_session)
+    supplied = {updated: now + timedelta(days=2), unchanged: None, added: now + timedelta(days=3), unknown: None}
+    if as_list:
+        supplied = [role if expires_at is None else {'role': role, 'expires_at': expires_at} for role, expires_at in supplied.items()]
+
+    report = core_role.sync_account_roles_from_idp(random_account, supplied, dry_run=dry_run, session=db_session)
+
+    assert (report['account'], report['dry_run']) == (random_account.external, dry_run)
+    assert [entry['role'] for entry in report['removed_expired']] == [expired]
+    assert report['removed_unsupplied'] == [{'role': unsupplied, 'expires_at': None}]
+    assert report['added'] == [{'role': added, 'expires_at': now + timedelta(days=3)}]
+    assert report['updated'] == [{'role': updated, 'previous_expires_at': now + timedelta(days=1), 'expires_at': now + timedelta(days=2)}]
+    assert report['unchanged'] == [{'role': unchanged, 'expires_at': None}]
+    assert (report['unknown'], report['held_back'], report['ignored_expired']) == ([unknown], [], [])
+    assert report['messages'][-1] == report['summary']
+
+    if dry_run:
+        assert core_role.list_account_roles(random_account, session=db_session) == before
+    else:
+        held = {entry['role']: entry['expires_at'] for entry in core_role.list_account_roles(random_account, session=db_session)}
+        assert held == {updated: now + timedelta(days=2), unchanged: None, added: now + timedelta(days=3)}
+
+
+def test_sync_account_roles_from_idp_not_assignable(random_account, role_factory, db_session):
+    """ROLE (CORE): Synchronising with an IdP leaves a role which is not assignable alone: it is neither assigned nor removed, even when expired, and keeps its expiry date."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+    expired, unsupplied, updated, supplied = (role_factory(assignable=False) for _ in range(4))
+    _assign_expired(random_account, expired, db_session)
+    core_role.add_account_role(random_account, unsupplied, force=True, session=db_session)
+    core_role.add_account_role(random_account, updated, expires_at=now + timedelta(days=1), force=True, session=db_session)
+    before = core_role.list_account_roles(random_account, session=db_session)
+
+    report = core_role.sync_account_roles_from_idp(random_account, {updated: now + timedelta(days=2), supplied: None}, session=db_session)
+
+    assert sorted(entry['role'] for entry in report['held_back']) == sorted([expired, unsupplied, updated, supplied])
+    assert report['removed_expired'] == report['removed_unsupplied'] == report['added'] == report['updated'] == []
+    assert core_role.list_account_roles(random_account, session=db_session) == before
+
+
+def test_sync_account_roles_from_idp_supplied_expired(random_account, role_factory, db_session):
+    """ROLE (CORE): Synchronising with an IdP ignores an expiry date which has already passed, or which is not after the activation date: the role is not assigned, or keeps its expiry date."""
+    now = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+    new, held, activating = role_factory(), role_factory(), role_factory()
+    core_role.add_account_role(random_account, held, expires_at=now + timedelta(days=1), session=db_session)
+    core_role.add_account_role(random_account, activating, activates_at=now + timedelta(days=2), expires_at=now + timedelta(days=3), session=db_session)
+    before = core_role.list_account_roles(random_account, session=db_session)
+
+    supplied = {new: now - timedelta(days=1), held: now - timedelta(days=1), activating: now + timedelta(days=1)}
+    report = core_role.sync_account_roles_from_idp(random_account, supplied, session=db_session)
+
+    assert sorted(entry['role'] for entry in report['ignored_expired']) == sorted([new, held, activating])
+    assert report['removed_unsupplied'] == report['added'] == report['updated'] == []
+    assert core_role.list_account_roles(random_account, session=db_session) == before
+
+
+@pytest.mark.parametrize('roles', ['analysts', 42, [42], [{'expires_at': None}], [{'role': ' '}], {'analysts': 'not a date'}])
+def test_sync_account_roles_from_idp_invalid_roles(random_account, db_session, roles):
+    """ROLE (CORE): Synchronising with an IdP refuses roles which are not a mapping or a list of names and {'role', 'expires_at'} entries."""
+    with pytest.raises(InputValidationError):
+        core_role.sync_account_roles_from_idp(random_account, roles, session=db_session)
+
+
+def test_sync_account_roles_from_idp_unknown_account(vo, db_session):
+    """ROLE (CORE): Synchronising the roles of an account which does not exist is refused, the account also being given by name."""
+    with pytest.raises(AccountNotFound):
+        core_role.sync_account_roles_from_idp('unknown%s' % generate_uuid()[:8], [], vo=vo, session=db_session)
+
+
 def test_add_reserved_role_rest(rest_client, auth_token):
     """ROLE (REST): Adding a reserved role is refused with 403."""
     response = rest_client.post('/roles/admin', headers=headers(auth(auth_token)), json={})
     assert response.status_code == 403
+
+
+@pytest.mark.parametrize('definition, expected', [
+    ({'description': 'no filter disabled'}, frozenset()),
+    ({'disable_filters': []}, frozenset()),
+    ({'disable_filters': ['list_scopes', ' list_content ']}, frozenset({'list_scopes', 'list_content'})),
+])
+def test_parse_roles_disable_filters(definition, expected):
+    """ROLE (CORE): A policy package role disables no filter, unless it names them in its 'disable_filters'."""
+    roles = permission._parse_roles([dict(definition, name='user')], 'policy.role')
+    assert roles['user']['disable_filters'] == expected
+
+
+@pytest.mark.parametrize('disable_filters', ['list_scopes', [''], ['list_scopes', 42], {'list_scopes': True}])
+def test_parse_roles_invalid_disable_filters(disable_filters):
+    """ROLE (CORE): A policy package role whose 'disable_filters' is not a list of filter names is refused."""
+    with pytest.raises(ErrorLoadingPolicyPackage):
+        permission._parse_roles([{'name': 'user', 'disable_filters': disable_filters}], 'policy.role')
+
+
+@pytest.fixture
+def policy_role_module(monkeypatch):
+    """Serve a fake policy package with an empty role module, and an empty role cache, for the test."""
+    role_module = types.ModuleType('fake_policy.role')
+    monkeypatch.setitem(sys.modules, 'fake_policy', types.ModuleType('fake_policy'))
+    monkeypatch.setitem(sys.modules, 'fake_policy.role', role_module)
+    monkeypatch.setattr(permission, '_get_policy_package_name', lambda: 'fake_policy')
+    monkeypatch.setattr(permission, 'role_definitions', None)
+    monkeypatch.setattr(permission, 'disabled_filters', None)
+    return role_module
+
+
+@pytest.mark.parametrize('attribute, getter', [
+    ('disable_filters_for_all_roles', permission.get_disabled_filters_for_all_roles),
+    ('disable_filters_for_all_accounts', permission.get_disabled_filters_for_all_accounts),
+])
+@pytest.mark.parametrize('attributes, expected', [
+    ({}, frozenset()),
+    ({'disable_filters': []}, frozenset()),
+    ({'disable_filters': ['list_scopes', ' get_scopes ']}, frozenset({'list_scopes', 'get_scopes'})),
+    ({'roles': [{'name': 'user'}], 'disable_filters': ['list_scopes']}, frozenset({'list_scopes'})),
+])
+def test_load_disabled_filters_for_all(policy_role_module, attribute, getter, attributes, expected):
+    """ROLE (CORE): A policy package disables no filter for all roles or all accounts, unless its role module names them in the matching attribute, with or without roles."""
+    for name, value in attributes.items():
+        setattr(policy_role_module, attribute if name == 'disable_filters' else name, value)
+    assert getter() == expected
+
+
+def test_load_disabled_filters_for_all_are_independent(policy_role_module):
+    """ROLE (CORE): The filters disabled for all roles and for all accounts are loaded separately."""
+    policy_role_module.disable_filters_for_all_roles = ['list_scopes']
+    policy_role_module.disable_filters_for_all_accounts = ['get_scopes']
+    assert permission.get_disabled_filters_for_all_roles() == frozenset({'list_scopes'})
+    assert permission.get_disabled_filters_for_all_accounts() == frozenset({'get_scopes'})
+
+
+@pytest.mark.parametrize('attribute', ['disable_filters_for_all_roles', 'disable_filters_for_all_accounts'])
+@pytest.mark.parametrize('disable_filters', ['list_scopes', [''], ['list_scopes', 42], {'list_scopes': True}])
+def test_load_invalid_disabled_filters_for_all(policy_role_module, attribute, disable_filters):
+    """ROLE (CORE): A policy package whose filters disabled for all roles or all accounts are not a list of filter names is refused."""
+    setattr(policy_role_module, attribute, disable_filters)
+    with pytest.raises(ErrorLoadingPolicyPackage):
+        permission.get_roles()
+
+
+@pytest.mark.parametrize('roles', [
+    {'analysts': {'description': 'Analysts', 'disable_filters': ['list_scopes']}, 'production': {}},
+    [{'name': ' analysts ', 'description': 'Analysts', 'disable_filters': ['list_scopes']}, {'name': 'production'}],
+], ids=['mapping', 'sequence'])
+def test_load_roles(policy_role_module, roles):
+    """ROLE (CORE): The roles are loaded from the role module of the policy package, as a mapping of name to definition or as a list of definitions carrying their name."""
+    policy_role_module.roles = roles
+    assert permission.get_roles() == {
+        'analysts': {'description': 'Analysts', 'disable_filters': frozenset({'list_scopes'})},
+        'production': {'description': None, 'disable_filters': frozenset()},
+    }
+
+
+@pytest.mark.parametrize('missing', ['policy package', 'role module', 'roles'])
+def test_load_no_roles(policy_role_module, monkeypatch, missing):
+    """ROLE (CORE): Without a policy package, without a role module in it, or without roles in that module, there are no policy roles and no disabled filter."""
+    if missing == 'policy package':
+        monkeypatch.setattr(permission, '_get_policy_package_name', lambda: None)
+    elif missing == 'role module':
+        monkeypatch.delitem(sys.modules, 'fake_policy.role')
+    assert permission.get_roles() == {}
+    assert permission.get_disabled_filters_for_all_roles() == permission.get_disabled_filters_for_all_accounts() == frozenset()
+
+
+@pytest.mark.parametrize('roles', [
+    'analysts', 42, [42], {'analysts': 'Analysts'}, [{'description': 'no name'}], [{'name': ' '}], [{'name': 'analysts'}, {'name': ' analysts '}],
+], ids=['string', 'number', 'definition not a mapping', 'mapping to a definition not a mapping', 'no name', 'empty name', 'defined twice'])
+def test_load_invalid_roles(policy_role_module, roles):
+    """ROLE (CORE): A policy package whose role definitions are malformed is refused."""
+    policy_role_module.roles = roles
+    with pytest.raises(ErrorLoadingPolicyPackage):
+        permission.get_roles()
+
+
+def _stub_disabled_filters(monkeypatch, roles=None, all_roles=frozenset(), all_accounts=frozenset()):
+    """Stub the filters the policy package disables for some roles, for all roles and for all accounts."""
+    monkeypatch.setattr(core_role.permission, 'get_roles', lambda: roles or {})
+    monkeypatch.setattr(core_role.permission, 'get_disabled_filters_for_all_roles', lambda: all_roles)
+    monkeypatch.setattr(core_role.permission, 'get_disabled_filters_for_all_accounts', lambda: all_accounts)
 
 
 @pytest.fixture
@@ -445,6 +721,60 @@ def policy_role(db_session):
     db_session.execute(delete(models.AccountRoleAssociation).where(models.AccountRoleAssociation.role == role))
     db_session.execute(delete(models.Roles).where(models.Roles.role == role))
     db_session.commit()
+
+
+@pytest.mark.parametrize('disable_filters, expires_at, disabled', [
+    (frozenset({'list_scopes'}), None, True),
+    (frozenset({'list_scopes'}), datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=1), True),
+    (frozenset({'list_scopes'}), datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=1), False),
+    (frozenset({'list_content'}), None, False),
+    (frozenset(), None, False),
+])
+def test_is_filter_disabled(policy_role, db_session, root_account, monkeypatch, disable_filters, expires_at, disabled):
+    """ROLE (CORE): A filter is only disabled by a role which disables it and which the account holds through an assignment which has not expired yet."""
+    _stub_disabled_filters(monkeypatch, roles={policy_role: {'description': None, 'disable_filters': disable_filters}})
+    assert not core_role.is_filter_disabled(root_account, 'list_scopes', session=db_session)
+
+    core_role.add_account_role(root_account, policy_role, expires_at=expires_at, activates_at=None if expires_at is None else expires_at - timedelta(days=1), session=db_session)
+    assert core_role.is_filter_disabled(root_account, 'list_scopes', session=db_session) is disabled
+
+
+def test_is_filter_disabled_reserved_role(reserved_role, db_session, random_account, monkeypatch):
+    """ROLE (CORE): A reserved role never disables a filter, even if the policy package says so for it or for all roles."""
+    _stub_disabled_filters(monkeypatch, roles={reserved_role: {'description': None, 'disable_filters': frozenset({'list_scopes'})}}, all_roles=frozenset({'list_scopes'}))
+    core_role.add_account_role(random_account, reserved_role, force=True, session=db_session)
+    try:
+        assert not core_role.is_filter_disabled(random_account, 'list_scopes', session=db_session)
+    finally:
+        core_role.delete_account_role(random_account, reserved_role, force=True, session=db_session)
+
+
+@pytest.mark.parametrize('disabled_filters, expires_at, disabled', [
+    (frozenset({'list_scopes'}), None, True),
+    (frozenset({'list_scopes'}), datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=1), True),
+    (frozenset({'list_scopes'}), datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=1), False),
+    (frozenset({'list_content'}), None, False),
+    (frozenset(), None, False),
+])
+def test_is_filter_disabled_for_all_roles(policy_role, random_account, db_session, monkeypatch, disabled_filters, expires_at, disabled):
+    """ROLE (CORE): A filter disabled for all roles is disabled for every account holding a role which does not disable it itself, but not for an account holding no role."""
+    _stub_disabled_filters(monkeypatch, roles={policy_role: {'description': None, 'disable_filters': frozenset()}}, all_roles=disabled_filters)
+    assert not core_role.is_filter_disabled(random_account, 'list_scopes', session=db_session)
+
+    core_role.add_account_role(random_account, policy_role, expires_at=expires_at, activates_at=None if expires_at is None else expires_at - timedelta(days=1), session=db_session)
+    assert core_role.is_filter_disabled(random_account, 'list_scopes', session=db_session) is disabled
+
+
+@pytest.mark.parametrize('disabled_filters, disabled', [
+    (frozenset({'list_scopes'}), True),
+    (frozenset({'list_content'}), False),
+    (frozenset(), False),
+])
+def test_is_filter_disabled_for_all_accounts(random_account, db_session, monkeypatch, disabled_filters, disabled):
+    """ROLE (CORE): A filter disabled for all accounts is disabled for every account, even for an account holding no role at all."""
+    _stub_disabled_filters(monkeypatch, all_accounts=disabled_filters)
+    assert not core_role.list_account_roles(random_account, session=db_session)
+    assert core_role.is_filter_disabled(random_account, 'list_scopes', session=db_session) is disabled
 
 
 @pytest.mark.parametrize('rbac, expected', [(True, []), (False, [{'scope': None}])], indirect=['rbac'])
@@ -715,8 +1045,9 @@ def test_clean_expired_account_roles(policy_role, reserved_role, random_account_
 
 
 def test_clean_expired_account_roles_route():
-    """ROLE (REST): DELETE /roles/accounts/expired cleans, while a GET there still reaches an account named 'expired'."""
+    """ROLE (REST): DELETE /roles/accounts/expired cleans, while a GET or PUT there still reaches an account named 'expired'."""
     from rucio.web.rest.flaskapi.v1.roles import make_doc
     adapter = make_doc().url_map.bind('localhost')
     assert adapter.match('/roles/accounts/expired', method='DELETE')[0] == 'roles.expired_account_roles'
     assert adapter.match('/roles/accounts/expired', method='GET') == ('roles.account_roles', {'account': 'expired'})
+    assert adapter.match('/roles/accounts/expired', method='PUT') == ('roles.account_roles', {'account': 'expired'})
