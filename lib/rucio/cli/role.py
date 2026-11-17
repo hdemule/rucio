@@ -109,6 +109,66 @@ def policy_footnotes(entries: "Iterable[Mapping[str, Any]]") -> list[str]:
     return lines
 
 
+# The letter shown for each operation a metadata permission can grant, in the order they are rendered: reading a key,
+# and writing it, i.e. adding, modifying or deleting it. Deleting a DID is not an operation on its metadata.
+METADATA_OPERATION_LETTERS: dict[DidOperationType, str] = {
+    DidOperationType.READ: 'r',
+    DidOperationType.WRITE: 'w',
+}
+
+# The keys of a metadata permission as listed by the server: '*' for every key, None for no key, which only makes the
+# matching DIDs visible.
+METADATA_ALL_KEYS = '*'
+
+
+def format_metadata_operations(operations: "Iterable[str]") -> str:
+    """
+    Render the operations a metadata permission grants compactly, e.g. 'rw' for read and write, 'r-' for read only,
+    '--' for none.
+
+    :param operations: The operation values that are granted, 'read' and/or 'write'.
+    """
+    granted = set(operations)
+    return ''.join(letter if operation.value in granted else '-' for operation, letter in METADATA_OPERATION_LETTERS.items())
+
+
+def describe_metadata_keys(keys: "Iterable[Optional[str]]") -> str:
+    """
+    Name the keys of metadata permissions, e.g. 'datatype, quality', 'every key' for '*' and 'no key' for None.
+
+    :param keys: The keys, as listed by the server.
+    """
+    keys = set(keys)
+    names = (['no key'] if None in keys else []) + (['every key'] if METADATA_ALL_KEYS in keys else [])
+    return ', '.join(names + sorted(key for key in keys if key not in (None, METADATA_ALL_KEYS)))
+
+
+def metadata_key_label(key: "Optional[str]") -> str:
+    """Name one key of a metadata permission as listed by the server, e.g. 'quality', '(every key)' for '*' and '(no key)' for None."""
+    if key is None:
+        return '(no key)'
+    return '(every key)' if key == METADATA_ALL_KEYS else key
+
+
+def format_metadata_permissions(permissions: "Iterable[Mapping[str, Any]]") -> str:
+    """
+    Render the metadata permissions of a role on a DID pattern, one line per key: its operations and the key, e.g.
+
+        rw  (every key)
+        r-  project
+
+    The permission on no key comes first, then the one on every key, then the keys in alphabetical order.
+
+    :param permissions: The metadata permissions on the DID pattern, as listed by the server.
+    """
+    def order(permission: "Mapping[str, Any]") -> tuple[int, str]:
+        key = permission['meta_key']
+        return (0, '') if key is None else (1, '') if key == METADATA_ALL_KEYS else (2, key)
+
+    return '\n'.join(f"{format_metadata_operations(permission['operations'])}  {metadata_key_label(permission['meta_key'])}"
+                     for permission in sorted(permissions, key=order))
+
+
 TREE_BRANCH = "|-- "
 TREE_LAST_BRANCH = "`-- "
 TREE_PLACEHOLDER_INDENT = "`-- "
@@ -307,18 +367,24 @@ def permission_lines(
     :param used: Gives the bytes an account uses on the RSEs of an RSE expression, to render each limit with the usage
                  measured against it, see :func:`format_limits`.
     :returns: The lines, as (type, target, operations, limits): the operations granted on a DID pattern, e.g. 'rw-'
-              (see :func:`format_operations`), and the limits on an RSE expression (see :func:`format_limits`), ''
-              where they do not apply. A permission of a type this client does not know is left out.
+              (see :func:`format_operations`), those granted on the metadata keys of a DID pattern, one key per line
+              (see :func:`format_metadata_permissions`), and the limits on an RSE expression (see
+              :func:`format_limits`), '' where they do not apply. A permission of a type this client does not know is
+              left out.
     """
     ops_by_did_pattern: dict[str, list[str]] = {}
+    metadata_by_did_pattern: dict[str, list["Mapping[str, Any]"]] = {}
     limits: list["Mapping[str, Any]"] = []
     for permission in permissions:
         if permission.get('type') == 'did':
             ops_by_did_pattern[permission['did_pattern']] = permission['operations']
+        elif permission.get('type') == 'metadata':
+            metadata_by_did_pattern.setdefault(permission['did_pattern'], []).append(permission)
         elif permission.get('type') == 'limit':
             limits.append(permission)
 
     lines = [('did', did_pattern, format_operations(ops), '') for did_pattern, ops in sorted(ops_by_did_pattern.items())]
+    lines.extend(('metadata', did_pattern, format_metadata_permissions(metadata), '') for did_pattern, metadata in sorted(metadata_by_did_pattern.items()))
     lines.extend(('limit', limit['rse_expression'], '', format_limits(limit, sizes, used)) for limit in sorted(limits, key=lambda limit: limit['rse_expression']))
     return lines
 
@@ -334,10 +400,13 @@ def format_permission_lists(
 
     Each line of :func:`permission_lines` is one entry, made of the same columns whatever its type,
     aligned across the entries of all the roles: its TYPE, its identifier and its parameters, i.e. the
-    operations on a DID pattern, or the limit on an RSE expression. A global limit on an expression matching
-    several RSEs lists them one per line, bracketed in the identifier column, its limit on the middle one:
+    operations on a DID pattern, those on the metadata keys of a DID pattern, one key per line, or the
+    limit on an RSE expression. A global limit on an expression matching several RSEs lists them one per
+    line, bracketed in the identifier column, its limit on the middle one:
 
         DID        physics:*  r--
+        METADATA   physics:*  rw  (every key)
+                              r-  project
         LIMIT      MOCK       local: 1 MB
                  | MOCK2   |
         LIMIT    | MOCK3   |- global: 100 kB
@@ -754,7 +823,23 @@ class RoleOperations(_LetterOperations):
     HELP = "any combination of r(ead), w(rite) and d(elete), e.g. 'r', 'rw', 'wd' or 'rwd', or 'none' for no operation"
 
 
+class MetadataOperations(_LetterOperations):
+    """
+    The operations of a metadata permission: letters among r and w, in any order and combination, e.g. 'r', 'w', 'rw'
+    or 'wr', or 'none' (case insensitive) for no operation, shown as '--' by `role permission list`.
+    """
+
+    LETTERS = METADATA_OPERATION_LETTERS
+    HELP = "any combination of r(ead) and w(rite), e.g. 'r', 'w' or 'rw', or 'none' for no operation"
+
+    def _unknown_message(self, value: str, unknown: "Sequence[str]") -> str:
+        if set(unknown) == {OPERATION_LETTERS[DidOperationType.DELETE]}:
+            return f"{value!r}: a metadata permission has no d(elete) operation, w(rite) also deletes a key. Expected {self.HELP}"
+        return super()._unknown_message(value, unknown)
+
+
 OPERATIONS = RoleOperations()
+METADATA_OPERATIONS = MetadataOperations()
 QUOTA_SIZE = QuotaSize()
 
 OPTIONAL_DATE = OptionalDateTime()
@@ -1153,16 +1238,16 @@ def permission_list(ctx: click.Context, role_name: str, detail: bool) -> None:
     lines = permission_lines(ctx.obj.client.list_role_permissions(role_name), SizeFormat.of(ctx.obj.human, exact=detail), used)
 
     # only fetch the (potentially large) list of every scope if a pattern actually needs expanding
-    needs_scopes = detail and any(permission_type == 'did' and _is_scope_wildcard(target) for permission_type, target, _, _ in lines)
+    needs_scopes = detail and any(permission_type in ('did', 'metadata') and _is_scope_wildcard(target) for permission_type, target, _, _ in lines)
     known_scopes = ctx.obj.client.list_scopes() if needs_scopes else []
 
-    did_rows, limit_rows = [], []
+    did_rows, metadata_rows, limit_rows = [], [], []
     for permission_type, target, operations, limits in lines:
-        if permission_type == 'did':
+        if permission_type in ('did', 'metadata'):
             cell = target
             if detail and _is_scope_wildcard(target):
                 cell = format_tree(target, _matching_scopes(target, known_scopes), placeholder="(no scope currently matches)")
-            did_rows.append([permission_type, cell, operations])
+            (did_rows if permission_type == 'did' else metadata_rows).append([permission_type, cell, operations])
         else:
             # a local limit is listed under the name of its single RSE, a global one by the RSEs its expression
             # currently matches, one per line, or by its expression if it matches none
@@ -1170,6 +1255,7 @@ def permission_list(ctx: click.Context, role_name: str, detail: bool) -> None:
 
     sections = [(headers, rows) for headers, rows in (
         (["TYPE", "IDENTIFIER", "OPERATION(S)"], did_rows),
+        (["TYPE", "IDENTIFIER", "OPERATION(S) ON KEY(S)"], metadata_rows),
         (["TYPE", "IDENTIFIER", "LIMIT"], limit_rows),
     ) if rows]
     entry = _role_entry(ctx, role_name, rbac['roles'])
@@ -1367,6 +1453,120 @@ def did_remove(ctx: click.Context, role_name: str, did_pattern: str, force: bool
     wider = _deciding_did_pattern(did_pattern, assigned)
     decided = f"decided by {wider} ({assigned[wider]}) again" if wider is not None else "no longer granted anything by this role through a DID permission"
     click.echo(f"Removed {removed} on {did_pattern} from role '{role_name}': the DIDs it matched are {decided}.")
+
+
+# --- Metadata ---------------------------------------------------------------------------------
+
+def _metadata_keys(keys: "Iterable[str]") -> list[str]:
+    """
+    The metadata keys given on the command line, each argument possibly holding several comma-separated keys.
+
+    An empty list stands for no key.
+    """
+    return sorted({key.strip() for argument in keys for key in argument.split(',') if key.strip()})
+
+
+def _assigned_metadata_operations(ctx: click.Context, role_name: str, did_pattern: str) -> dict[Optional[str], str]:
+    """The operations of the metadata permissions of a role on a DID pattern, e.g. 'r-', by key (None for no key)."""
+    return {
+        permission['meta_key']: format_metadata_operations(permission['operations'])
+        for permission in ctx.obj.client.list_role_permissions(role_name)
+        if permission.get('type') == 'metadata' and permission['did_pattern'] == did_pattern
+    }
+
+
+@permission.group("metadata")
+def permission_metadata() -> None:
+    """Manage the operations a role grants on metadata keys of DIDs.
+
+    \b
+    r  see the key and its value, and list the DIDs (without their data)
+    w  r, and add, modify or delete the key
+    On the keys it names, it overrides the DID permissions of the role: e.g. DID 'r' on
+    'data:*' and metadata 'none' on 'provenance' of 'data:*' hide that key."""
+
+
+@permission_metadata.command("add")
+@click.argument("role_name")
+@click.argument("did_pattern")
+@click.argument("operations", type=METADATA_OPERATIONS)
+@click.argument("keys", metavar="[KEY...]", nargs=-1)
+@click.option("--force", is_flag=True, default=False, help="Even if the role is locked.")
+@click.pass_context
+def metadata_add(ctx: click.Context, role_name: str, did_pattern: str, operations: list[DidOperationType], keys: tuple[str, ...], force: bool) -> None:
+    """Set OPERATIONS on each KEY of DID_PATTERN for ROLE_NAME, replacing them.
+
+    \b
+    DID_PATTERN  SCOPE:NAME, a '*' only at the end of a part (quote it):
+                   '*' or '*:*'           every DID
+                   'data*' or 'data*:*'   the DIDs of the scopes starting with data
+                   'data' or 'data:*'     the DIDs of the scope data
+                   'data:raw*'            the DIDs of data whose name starts with raw
+                   'data:raw1'            the DID data:raw1
+    OPERATIONS   r, w in any order, e.g. 'rw', or 'none' (listed '--') to hide the keys.
+                 w also grants r: 'w' is stored as 'rw'.
+    KEY          keys, spaced or comma-separated, e.g. 'quality,datatype'; '*' for every
+                 key (quote it); no KEY to only list the DIDs (OPERATIONS 'r').
+    The keys Rucio reserves (bytes, checksums, ...) and those removing the DID (lifetime, ...) can only get 'r'."""
+    did_pattern = _normalize_did_pattern(did_pattern)
+    meta_keys = _metadata_keys(keys)
+    if not _confirm_did_pattern(ctx, did_pattern, "add"):
+        click.echo(f"Skipped DID pattern '{did_pattern}', no permission was set on it.")
+        return
+
+    assigned = _assigned_metadata_operations(ctx, role_name, did_pattern)
+    parameters: dict[str, Any] = {'did_pattern': did_pattern, 'operations': [op.value for op in operations]}
+    if meta_keys:
+        parameters['keys'] = meta_keys
+    with _lock_hint(role_name):
+        ctx.obj.client.add_role_permission(role_name, 'metadata', parameters, force=force)
+
+    # the server completes the operations with those they include, 'w' with 'r'
+    given = format_metadata_operations(op.value for op in operations)
+    new = _assigned_metadata_operations(ctx, role_name, did_pattern).get(meta_keys[0] if meta_keys else None, given)
+    _echo_completed_operations(given, new, f"{describe_metadata_keys(meta_keys or [None])} of {did_pattern}")
+    changed: dict[str, list[Optional[str]]] = {}
+    for key in meta_keys or [None]:
+        if key in assigned and assigned[key] != new:
+            changed.setdefault(assigned[key], []).append(key)
+    for old, changed_keys in sorted(changed.items()):
+        click.echo(f"Replaced {old} by {new} on {describe_metadata_keys(changed_keys)} of {did_pattern}.")
+    if meta_keys:
+        click.echo(f"Set {new} on {describe_metadata_keys(meta_keys)} of {did_pattern} for role '{role_name}'.")
+    else:
+        click.echo(f"Set {new} on no key of {did_pattern} for role '{role_name}': the DIDs it matches are visible.")
+
+
+@permission_metadata.command("remove")
+@click.argument("role_name")
+@click.argument("did_pattern")
+@click.argument("keys", metavar="[KEY...]", nargs=-1)
+@click.option("--force", is_flag=True, default=False, help="Even if the role is locked.")
+@click.pass_context
+def metadata_remove(ctx: click.Context, role_name: str, did_pattern: str, keys: tuple[str, ...], force: bool) -> None:
+    """Remove the metadata permissions of ROLE_NAME on each KEY of DID_PATTERN.
+
+    \b
+    DID_PATTERN, KEY  as listed by `rucio role permission list`: '*' for every key,
+                      no KEY for the one on no key. The keys fall back to the DID permissions."""
+    did_pattern = _normalize_did_pattern(did_pattern)
+    meta_keys = _metadata_keys(keys)
+    assigned = _assigned_metadata_operations(ctx, role_name, did_pattern)
+    missing = [key for key in meta_keys or [None] if key not in assigned]
+    if missing:
+        raise RolePermissionNotFound(
+            f"Role '{role_name}' has no metadata permission on {describe_metadata_keys(missing)} of {did_pattern}, nothing was removed."
+            + (f" Its metadata permissions on {did_pattern} are on: {describe_metadata_keys(assigned)}." if assigned else ""))
+    if not _confirm_did_pattern(ctx, did_pattern, "remove"):
+        click.echo(f"Skipped DID pattern '{did_pattern}', no permission was removed from it.")
+        return
+
+    parameters: dict[str, Any] = {'did_pattern': did_pattern}
+    if meta_keys:
+        parameters['keys'] = meta_keys
+    with _lock_hint(role_name):
+        ctx.obj.client.delete_role_permission(role_name, 'metadata', parameters, force=force)
+    click.echo(f"Removed the metadata permission(s) on {describe_metadata_keys(meta_keys or [None])} of {did_pattern} from role '{role_name}'.")
 
 
 # --- Limits -----------------------------------------------------------------------------------
