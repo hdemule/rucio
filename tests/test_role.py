@@ -85,7 +85,7 @@ def _get_role(role, session):
 
 def test_admin_is_reserved():
     """ROLE (CORE): The admin role is reserved."""
-    assert core_role.is_reserved_role('admin')
+    assert core_role.is_role_reserved('admin')
 
 
 def test_admin_role_exists(db_session):
