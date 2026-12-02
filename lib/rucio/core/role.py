@@ -224,7 +224,7 @@ def _role_not_assignable(role: str, session: "Session") -> bool:
 # Roles
 # ----------------------------------------------------------------------------------------------
 
-def is_reserved_role(role: str) -> bool:
+def is_role_reserved(role: str) -> bool:
     """Tell whether a role is reserved by Rucio, see `RESERVED_ROLES`."""
     return role in RESERVED_ROLES
 
@@ -235,7 +235,7 @@ def list_roles(session: "Session") -> list[dict[str, Any]]:
     """
     stmt = select(models.Roles.role, models.Roles.description, models.Roles.assignable, models.Roles.locked).order_by(models.Roles.role)
     return [
-        {"role": role, "description": description, "assignable": assignable, "locked": locked, "reserved": is_reserved_role(role)}
+        {"role": role, "description": description, "assignable": assignable, "locked": locked, "reserved": is_role_reserved(role)}
         for role, description, assignable, locked in session.execute(stmt).all()
     ]
 
@@ -251,7 +251,7 @@ def add_role(role: str, description: Optional[str] = None, assignable: bool = Tr
     :param session: The database session.
     :raises RoleReserved: If the role is reserved, see `RESERVED_ROLES`.
     """
-    if is_reserved_role(role):
+    if is_role_reserved(role):
         raise RoleReserved("Role '%s' is reserved, so it cannot be added." % role)
 
     new_role = models.Roles(role=role, description=_normalize_description(description), assignable=assignable, locked=locked)
@@ -294,7 +294,7 @@ def update_role(
     if role_obj is None:
         raise RoleNotFound("Role '%s' does not exist." % role)
 
-    if is_reserved_role(role):
+    if is_role_reserved(role):
         if description is not None or locked is not None:
             raise RoleReserved("Role '%s' is reserved, so only its assignable state can be changed." % role)
     elif description is not None or assignable is not None:
@@ -336,7 +336,7 @@ def delete_role(role: str, force: bool = False, *, session: "Session") -> None:
     if role_obj is None:
         raise RoleNotFound("Role '%s' does not exist." % role)
 
-    if is_reserved_role(role):
+    if is_role_reserved(role):
         raise RoleReserved("Role '%s' is reserved, so it cannot be deleted." % role)
 
     _ensure_unlocked(role, force, session, action="deleted")
@@ -390,7 +390,7 @@ def list_account_roles(account: "InternalAccount", session: "Session") -> list[d
         .order_by(models.AccountRoleAssociation.role)
     )
     return [
-        {"role": role, "activates_at": activates_at, "expires_at": expires_at, "description": description, "reserved": is_reserved_role(role)}
+        {"role": role, "activates_at": activates_at, "expires_at": expires_at, "description": description, "reserved": is_role_reserved(role)}
         for role, activates_at, expires_at, description in session.execute(stmt).all()
     ]
 
@@ -1544,7 +1544,7 @@ def add_role_permission(
     target, parameters = _split_target(handler, parameters)
     target = handler.normalize_target(target, session=session)
     parameters = handler.normalize_parameters(parameters, removing=False)
-    if is_reserved_role(role):
+    if is_role_reserved(role):
         raise RoleReserved("Role '%s' is reserved, so no permission can be granted to it." % role)
     _ensure_unlocked(role, force, session)
 
@@ -1588,7 +1588,7 @@ def delete_role_permission(
     target, parameters = _split_target(handler, parameters)
     target = handler.normalize_target(target, session=session)
     parameters = handler.normalize_parameters(parameters, removing=True)
-    if is_reserved_role(role):
+    if is_role_reserved(role):
         raise RoleReserved("Role '%s' is reserved, so no permission can be removed from it." % role)
     _ensure_unlocked(role, force, session)
 
@@ -1669,7 +1669,7 @@ def is_filter_disabled(account: "InternalAccount", filter_name: str, *, session:
     else:
         roles = [
             role for role, definition in permission.get_roles().items()
-            if filter_name in definition.get('disable_filters', ()) and not is_reserved_role(role)
+            if filter_name in definition.get('disable_filters', ()) and not is_role_reserved(role)
         ]
         if not roles:
             return False
@@ -1930,7 +1930,7 @@ def sync_roles_from_policy_package_dry_run(*, session: "Session") -> None:
     for role in sorted(roles):
         description = _normalize_description(roles[role].get("description"))
 
-        if is_reserved_role(role):
+        if is_role_reserved(role):
             skipped_reserved += 1
             print("  Role '%s' is reserved, so it would be left untouched." % role)
             continue
@@ -1956,7 +1956,7 @@ def sync_roles_from_policy_package_dry_run(*, session: "Session") -> None:
     # one that was created by hand through the CLI; a locked role is out of the policy
     # package's reach entirely, so it is left untouched even if the policy package does not define it
     for role in sorted(set(current) - set(roles)):
-        if is_reserved_role(role):
+        if is_role_reserved(role):
             skipped_reserved += 1
             print("  Role '%s' is not defined by the policy package but is reserved, so it would be left untouched." % role)
         elif current[role]["locked"]:
@@ -2009,7 +2009,7 @@ def sync_roles_from_policy_package(*, session: "Session") -> None:
         for role in sorted(roles):
             description = _normalize_description(roles[role].get("description"))
 
-            if is_reserved_role(role):
+            if is_role_reserved(role):
                 skipped_reserved += 1
                 print("  Role '%s' is reserved, so it is left untouched." % role)
                 continue
@@ -2038,7 +2038,7 @@ def sync_roles_from_policy_package(*, session: "Session") -> None:
         # can be relied on to cascade, so each deleted role takes its permissions and its account
         # assignments along explicitly.
         for role in sorted(set(current) - set(roles)):
-            if is_reserved_role(role):
+            if is_role_reserved(role):
                 skipped_reserved += 1
                 print("  Role '%s' is not defined by the policy package but is reserved, so it is left untouched." % role)
                 continue
