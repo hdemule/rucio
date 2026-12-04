@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from json import dumps
+from typing import TYPE_CHECKING
 
 from flask import Flask, Response, request
 
@@ -22,6 +23,9 @@ from rucio.common.utils import APIEncoder
 from rucio.gateway.lifetime_exception import add_exception, list_exceptions, update_exception
 from rucio.web.rest.flaskapi.authenticated_bp import AuthenticatedBlueprint
 from rucio.web.rest.flaskapi.v1.common import ErrorHandlingMethodView, check_accept_header_wrapper_flask, generate_http_error_flask, json_parameters, param_get, response_headers, try_stream
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 class LifetimeException(ErrorHandlingMethodView):
@@ -87,7 +91,7 @@ class LifetimeException(ErrorHandlingMethodView):
             description: "Not acceptable"
         """
         try:
-            def generate(issuer, vo):
+            def generate(issuer: str, vo: str) -> "Iterator[str]":
                 for exception in list_exceptions(issuer=issuer, vo=vo):
                     yield dumps(exception, cls=APIEncoder) + '\n'
 
@@ -232,7 +236,7 @@ class LifetimeExceptionId(ErrorHandlingMethodView):
             description: "Not acceptable"
         """
         try:
-            def generate(issuer, vo):
+            def generate(issuer: str, vo: str) -> "Iterator[str]":
                 for exception in list_exceptions(issuer=issuer, exception_id=exception_id, vo=vo):
                     yield dumps(exception, cls=APIEncoder) + '\n'
 

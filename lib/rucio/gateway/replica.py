@@ -311,9 +311,12 @@ def list_replicas(
             sign_urls = True
 
         for d in dids:
-            auth_result = permission.has_permission(issuer=issuer, vo=vo, action='list_replicas', kwargs={'scope': d['scope'], 'name': d['name']}, session=session)
-            if not auth_result.allowed:
-                raise exception.AccessDenied('Account %s cannot list replicas of data identifier %s:%s. Either the requested scope does not exist or the account lacks required permissions.' % (issuer, d['scope'], d['name']))
+            # without an issuer (the unauthenticated /redirect, which is refused while RBAC is enabled), there is
+            # no account to check, so that the replicas are listed as before
+            if issuer is not None:
+                auth_result = permission.has_permission(issuer=issuer, vo=vo, action='list_replicas', kwargs={'scope': d['scope'], 'name': d['name']}, session=session)
+                if not auth_result.allowed:
+                    raise exception.AccessDenied('Account %s cannot list replicas of data identifier %s:%s. Either the requested scope does not exist or the account lacks required permissions.' % (issuer, d['scope'], d['name']))
 
             d['scope'] = InternalScope(d['scope'], vo=vo)
 
