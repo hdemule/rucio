@@ -170,11 +170,22 @@ def generic_permission_policy(vo: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """
     Check the permissions of the VO with the generic permission policy, whatever the policy package of the
     instance is: the role permissions (RBAC) are part of the generic policy. Only applies in-process, not to
-    the REST server.
+    the REST server. In a multi-VO instance, the actions the generic policy does not know, such as
+    'access_rule_vo', are still decided by the generic multi-VO policy.
     """
+    from types import SimpleNamespace
+
+    from rucio.common.config import config_get_bool
     from rucio.core import permission
-    from rucio.core.permission import generic
-    monkeypatch.setitem(permission.permission_modules, vo, generic)
+    from rucio.core.permission import generic, generic_multi_vo
+    policy = generic
+    if config_get_bool('common', 'multi_vo', raise_exception=False, default=False):
+        def has_permission(issuer, action, kwargs, *, session):
+            module = generic_multi_vo if action == 'access_rule_vo' else generic
+            return module.has_permission(issuer, action, kwargs, session=session)
+        # the listing filters, which the namespace lacks, fall back to the generic policy
+        policy = SimpleNamespace(has_permission=has_permission)
+    monkeypatch.setitem(permission.permission_modules, vo, policy)
 
 
 @pytest.fixture(scope='session')

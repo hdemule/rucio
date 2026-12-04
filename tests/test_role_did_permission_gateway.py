@@ -27,6 +27,7 @@ from typing import Any, Optional, Union
 import pytest
 from sqlalchemy import delete, update
 
+from rucio.common.config import config_get_bool
 from rucio.common.constants import ADMIN_ROLE
 from rucio.common.exception import AccessDenied, DataIdentifierNotFound, RequestNotFound, RSENotFound, RucioException, RuleNotFound, UnsupportedOperation
 from rucio.common.types import InternalAccount, InternalScope
@@ -684,7 +685,12 @@ def test_examining_a_rule_only_names_the_readable_files(world):
 def test_unknown_rules_are_reported_as_in_standard_rucio(world, rbac):
     """ROLE DID PERMISSION (GATEWAY): A rule which does not exist has an empty history and is not found, a badly formatted id is refused, as in standard Rucio."""
     unknown = generate_uuid()
-    assert list(gw_rule.list_replication_rule_history(unknown, issuer=world.alice, vo=world.vo)) == []
+    if config_get_bool('common', 'multi_vo', raise_exception=False, default=False):
+        # a multi-VO instance first checks the VO of the rule, which is not found
+        with pytest.raises(RuleNotFound):
+            gw_rule.list_replication_rule_history(unknown, issuer=world.alice, vo=world.vo)
+    else:
+        assert list(gw_rule.list_replication_rule_history(unknown, issuer=world.alice, vo=world.vo)) == []
     with pytest.raises(RuleNotFound):
         gw_rule.get_replication_rule(unknown, issuer=world.alice, vo=world.vo)
     with pytest.raises(RuleNotFound):
