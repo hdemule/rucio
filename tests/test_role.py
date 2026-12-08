@@ -954,6 +954,33 @@ def test_account_roles_rest(rest_client, auth_token, user_token, policy_role, ra
     assert rest_client.get(f'/roles/accounts/{other.external}', headers=headers(auth(user_token))).status_code == 403
 
 
+def test_sync_account_roles_rest(rest_client, auth_token, policy_role, random_account, db_session):
+    """ROLE (REST): PUT /roles/accounts/<account> synchronises the roles of an account with those supplied by an IdP, a dry run only reporting it, with 400 and 404 errors."""
+    db_session.commit()
+    path = f'/roles/accounts/{random_account.external}'
+
+    def sync(body, account_path=path):
+        return rest_client.put(account_path, headers=headers(auth(auth_token)), json=body)
+
+    def held_roles():
+        return [entry['role'] for entry in rest_client.get(path, headers=headers(auth(auth_token))).get_json()['roles']]
+
+    response = sync({'roles': [policy_role], 'dry_run': True})
+    assert response.status_code == 200
+    report = response.get_json()
+    assert report['dry_run'] is True and [entry['role'] for entry in report['added']] == [policy_role] and report['summary']
+    assert held_roles() == []
+
+    response = sync({'roles': {policy_role: '2099-01-01T00:00:00'}})
+    assert response.status_code == 200
+    assert response.get_json()['dry_run'] is False and held_roles() == [policy_role]
+
+    assert sync({'roles': 'not a list'}).status_code == 400
+    assert sync({'roles': []}, f'/roles/accounts/unknown{generate_uuid()[:8]}').status_code == 404
+    assert sync({'roles': []}).status_code == 200
+    assert held_roles() == []
+
+
 @pytest.mark.usefixtures('generic_permission_policy')
 def test_role_management_refused_rest(rest_client, user_token, policy_role, random_account, db_session):
     """ROLE (REST): An account which is neither root nor an admin may not manage the roles (403)."""
@@ -972,6 +999,7 @@ def test_role_management_refused_rest(rest_client, user_token, policy_role, rand
         ('put', f'/roles/{policy_role}/accounts/{account}', {'expires_at': None}),
         ('delete', f'/roles/{policy_role}/accounts/{account}', {}),
         ('delete', '/roles/accounts/expired', {'dry_run': True}),
+        ('put', f'/roles/accounts/{account}', {'roles': [], 'dry_run': True}),
     ]
     for method, path, body in calls:
         response = getattr(rest_client, method)(path, headers=headers(auth(user_token)), json=body)
@@ -991,11 +1019,12 @@ def test_role_management_refused_rest(rest_client, user_token, policy_role, rand
     lambda account, role, vo: gw_role.set_account_role_expires_at(account, role, None, issuer=account, vo=vo),
     lambda account, role, vo: gw_role.set_account_role_dates(account, role, issuer=account, expires_at=None, vo=vo),
     lambda account, role, vo: gw_role.clean_expired_account_roles(issuer=account, dry_run=True, vo=vo),
+    lambda account, role, vo: gw_role.sync_account_roles(account, [], issuer=account, dry_run=True, vo=vo),
     lambda account, role, vo: gw_role.list_role_permissions(role, issuer=account, vo=vo),
     lambda account, role, vo: gw_role.add_role_permission(role, RolePermissionType.DID, {'did_pattern': 'mock:gw*', 'operations': ['read']}, issuer=account, vo=vo),
     lambda account, role, vo: gw_role.delete_role_permission(role, RolePermissionType.DID, {'did_pattern': 'mock:gw*'}, issuer=account, vo=vo),
 ], ids=['list_roles', 'add_role', 'update_role', 'delete_role', 'list_role_accounts', 'add_account_role', 'delete_account_role',
-        'set_account_role_activates_at', 'set_account_role_expires_at', 'set_account_role_dates', 'clean_expired_account_roles',
+        'set_account_role_activates_at', 'set_account_role_expires_at', 'set_account_role_dates', 'clean_expired_account_roles', 'sync_account_roles',
         'list_role_permissions', 'add_role_permission', 'delete_role_permission'])
 @pytest.mark.parametrize('rbac', [True, False], indirect=True)
 def test_role_management_refused_gateway(policy_role, random_account, db_session, vo, rbac, call):
