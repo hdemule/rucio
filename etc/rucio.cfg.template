@@ -209,6 +209,12 @@ results = /opt/rucio/auditor-results
 #   rucio config set --section rbac --key enabled --value True
 # In any case, RBAC is disabled by default
 # enabled = False
+# The IdP the rucio-role-idp-sync daemon synchronises the role assignments of the accounts with, given as its
+# entry in [oidc] idpsecrets, whose "SCIM" client must be granted the client_credentials grant and the scim:read scope.
+# Leave it unset to synchronise with no IdP.
+# idp_issuer = wlcg
+# The IdP group whose subgroups are the roles: membership of rucio/roles/admin gives the role admin.
+# idp_roles_group = rucio/roles
 
 [policy]
 package = atlas_rucio_policy_package
