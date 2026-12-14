@@ -1365,6 +1365,16 @@ class RoleLocked(RucioException):
         self.error_code = 129
 
 
+class RolePermissionsManaged(RucioException):
+    """
+    RolePermissionsManaged
+    """
+    def __init__(self, *args):
+        super(RolePermissionsManaged, self).__init__(*args)
+        self._message = "The permissions of the role are managed by the policy package: changing them from within Rucio needs force, and the next synchronisation reverts it."
+        self.error_code = 131
+
+
 class RoleReserved(RucioException):
     """
     RoleReserved

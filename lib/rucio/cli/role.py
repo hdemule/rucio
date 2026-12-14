@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import click
 
-from rucio.common.exception import RoleAssignmentDisabled, RoleInUse, RoleLocked, RolePermissionNotFound
+from rucio.common.exception import AccessDenied, RoleAssignmentDisabled, RoleInUse, RoleLocked, RolePermissionNotFound
 from rucio.common.utils import str_to_date
 
 if TYPE_CHECKING:
@@ -57,6 +57,55 @@ def format_operations(operations: "Iterable[str]") -> str:
         letter if operation.value in granted else '-'
         for operation, letter in OPERATION_LETTERS.items()
     )
+
+
+class PolicyMark(NamedTuple):
+    """A way the policy package customises a role, marked next to its name, see :func:`format_policy_marks`."""
+    mark: str
+    # explains the mark under the output, see :func:`policy_footnotes`
+    footnote: str
+    # whether it applies to a role, as listed by the server
+    applies: "Callable[[Mapping[str, Any]], bool]"
+
+
+# The ways the policy package customises a role, in the order their marks are rendered. A server which does not tell,
+# e.g. an older one, shows none.
+POLICY_MARKS: tuple[PolicyMark, ...] = (
+    PolicyMark('*', "DID permissions for this role are managed by the policy package. Any internal modification will be "
+                    "reverted by a policy package synchronization.",
+               lambda entry: bool(entry.get('permissions_managed'))),
+)
+
+
+def format_policy_marks(entry: "Mapping[str, Any]") -> str:
+    """
+    Mark how the policy package customises a role, to put next to its name, e.g. ' (*)', '' if it does not.
+
+    :param entry: The role, as listed by the server.
+    """
+    marks = [mark.mark for mark in POLICY_MARKS if mark.applies(entry)]
+    return f" ({' '.join(marks)})" if marks else ''
+
+
+def policy_footnotes(entries: "Iterable[Mapping[str, Any]]") -> list[str]:
+    """
+    Explain the marks of :func:`format_policy_marks` under the output, e.g.
+
+        (*) DID permissions for this role are managed by the policy package. Any internal
+            modification will be reverted by a policy package synchronization.
+
+    Only the marks shown are explained.
+
+    :param entries: The roles, as listed by the server.
+    :returns: The lines, wrapped to the terminal, none if there is nothing to tell.
+    """
+    entries = list(entries)
+    shown = [mark for mark in POLICY_MARKS if any(mark.applies(entry) for entry in entries)]
+    width = max(len(mark.mark) for mark in POLICY_MARKS) + 3
+    lines = []
+    for mark in shown:
+        lines.extend(textwrap.wrap(f"({mark.mark})".ljust(width) + mark.footnote, terminal_width(), subsequent_indent=' ' * width))
+    return lines
 
 
 TREE_BRANCH = "|-- "
@@ -531,13 +580,17 @@ def _fill(text: str) -> str:
     return textwrap.fill(text, terminal_width())
 
 
-def _role_label(role_name: str, reserved: bool, emphasized: bool = False) -> str:
-    """The name of a role, in bold if `emphasized`, tagged with `RESERVED_ROLE_TAG` if it is reserved."""
+def _role_label(role_name: str, reserved: bool, emphasized: bool = False, marks: str = '') -> str:
+    """
+    The name of a role, in bold if `emphasized`, tagged with `RESERVED_ROLE_TAG` if it is reserved.
+
+    :param marks: How the policy package customises the role, see :func:`format_policy_marks`.
+    """
     name = click.style(role_name, bold=True) if emphasized else role_name
-    return f"{name} {RESERVED_ROLE_TAG}" if reserved else name
+    return (f"{name} {RESERVED_ROLE_TAG}" if reserved else name) + marks
 
 
-def _role_card(role_name: str, reserved: bool, properties: "Sequence[tuple[str, str]]", description: Optional[str]) -> str:
+def _role_card(role_name: str, reserved: bool, properties: "Sequence[tuple[str, str]]", description: Optional[str], marks: str = '') -> str:
     """
     A role as the first cell of a row of a `--detail` table, its name emphasized, its properties and its description below it:
 
@@ -548,9 +601,10 @@ def _role_card(role_name: str, reserved: bool, properties: "Sequence[tuple[str, 
         Reads the DIDs of scope physics.
 
     :param properties: The properties, as their label and value, e.g. ('assignable', 'True').
+    :param marks: How the policy package customises the role, see :func:`format_policy_marks`.
     """
     label_width = max(len(label) for label, _ in properties) + 1
-    lines = [_role_label(role_name, reserved, emphasized=True)]
+    lines = [_role_label(role_name, reserved, emphasized=True, marks=marks)]
     lines.extend(f"{(label + ':').ljust(label_width)} {value}" for label, value in properties)
     if description:
         lines.extend(['', description])
@@ -610,21 +664,25 @@ def list_(ctx: click.Context, detail: bool) -> None:
     roles = ctx.obj.client.list_roles()
     if not detail:
         rows = [
-            [_role_label(entry['role'], bool(entry.get('reserved'))), str(entry.get('assignable')), str(entry.get('locked')), entry.get('description') or '-']
+            [_role_label(entry['role'], bool(entry.get('reserved')), marks=format_policy_marks(entry)), str(entry.get('assignable')), str(entry.get('locked')), entry.get('description') or '-']
             for entry in roles
         ]
-        echo_fitted(ctx, format_table([(["ROLE", "ASSIGNABLE", "LOCKED", "DESCRIPTION"], rows)], {0: IDENTIFIER_COLUMN, 3: TEXT_COLUMN}))
+        table = format_table([(["ROLE", "ASSIGNABLE", "LOCKED", "DESCRIPTION"], rows)], {0: IDENTIFIER_COLUMN, 3: TEXT_COLUMN})
+        echo_fitted(ctx, '\n'.join([table, *policy_footnotes(roles)]))
         return
 
     rows = [
-        [_role_card(entry['role'], bool(entry.get('reserved')), [('assignable', str(entry.get('assignable'))), ('locked', str(entry.get('locked')))], entry.get('description')), '']
+        [_role_card(entry['role'], bool(entry.get('reserved')),
+                    [('assignable', str(entry.get('assignable'))), ('locked', str(entry.get('locked')))],
+                    entry.get('description'), marks=format_policy_marks(entry)), '']
         for entry in roles
     ]
     permissions = _role_permissions([
         (entry['role'], bool(entry.get('reserved')), [] if entry.get('reserved') else ctx.obj.client.list_role_permissions(entry['role']))
         for entry in roles
     ])
-    echo_fitted(ctx, format_table([(["ROLE", "PERMISSIONS"], rows)], {0: ROLE_COLUMN, 1: PERMISSIONS_COLUMN}, fitted={1: permissions}))
+    table = format_table([(["ROLE", "PERMISSIONS"], rows)], {0: ROLE_COLUMN, 1: PERMISSIONS_COLUMN}, fitted={1: permissions})
+    echo_fitted(ctx, '\n'.join([table, *policy_footnotes(roles)]))
 
 
 @role.command("add")
@@ -655,13 +713,20 @@ def update(ctx: click.Context, role_name: str, description: Optional[str], assig
     if description is None and assignable is None and locked is None:
         raise click.UsageError("At least one of --description, --assignable or --locked must be given.")
 
-    if locked is False and not _confirm_unlock(ctx, role_name):
+    entry = _role_entry(ctx, role_name, ()) if locked is False else None
+    unlocking = entry is not None and bool(entry.get('locked'))
+    if unlocking and not _confirm_unlock(role_name):
         click.echo("Aborted, the role was not updated.")
         return
 
     with _lock_hint(role_name):
         ctx.obj.client.update_role(role_name, description=description, assignable=assignable, locked=locked, force=force)
     click.echo(f"Role '{role_name}' updated.")
+    # the policy package only manages the DID permissions of a role it defines them for, once the role is unlocked
+    entry = _role_entry(ctx, role_name, ()) if unlocking else None
+    if entry is not None and entry.get('permissions_managed'):
+        click.echo(_fill(f"Note: the policy package defines the DID permissions of role '{role_name}': now that the role is unlocked, "
+                         "the next synchronisation applies them, replacing the current ones."))
 
 
 @role.command("remove")
@@ -681,17 +746,12 @@ def delete(ctx: click.Context, role_name: str, force: bool) -> None:
     click.echo(f"Role '{role_name}' deleted.")
 
 
-def _confirm_unlock(ctx: click.Context, role_name: str) -> bool:
+def _confirm_unlock(role_name: str) -> bool:
     """
-    Explain what unlocking a role implies, and ask for confirmation.
-
-    Always True for a role which is not locked, since there is nothing to unlock.
+    Explain what unlocking a locked role implies, and ask for confirmation.
 
     :returns: True if the caller should proceed, False if the user declined.
     """
-    if not any(entry['role'] == role_name and entry.get('locked') for entry in ctx.obj.client.list_roles()):
-        return True
-
     click.echo(f"You are about to unlock role '{role_name}'. This means that its description, assignable state and associated permissions can be changed, and the role deleted (e.g. by a policy package synchronization).")
 
     return click.confirm(f"Do you really want to unlock role '{role_name}'?")
@@ -744,23 +804,25 @@ def account_list(ctx: click.Context, account_name: Optional[str], role_name: Opt
     title = _fill(f"Roles for account '{rbac['account']}':")
     if not detail:
         rows = [
-            [_role_label(entry['role'], bool(entry.get('reserved'))), _format_date(entry.get('activates_at')), _format_date(entry.get('expires_at'))]
+            [_role_label(entry['role'], bool(entry.get('reserved')), marks=format_policy_marks(entry)), _format_date(entry.get('activates_at')), _format_date(entry.get('expires_at'))]
             for entry in rbac['roles']
         ]
         table = format_table([(["ROLE", "ACTIVATES AT", "EXPIRES AT"], rows)], {0: IDENTIFIER_COLUMN, 1: DATE_COLUMN, 2: DATE_COLUMN})
-        echo_fitted(ctx, f"{title}\n{table}")
+        echo_fitted(ctx, '\n'.join([title, table, *policy_footnotes(rbac['roles'])]))
         return
 
     permissions_by_role: dict[str, list[dict[str, Any]]] = {}
     for permission in rbac['permissions']:
         permissions_by_role.setdefault(permission['role'], []).append(permission)
     rows = [
-        [_role_card(entry['role'], bool(entry.get('reserved')), [('from', _format_date(entry.get('activates_at'))), ('until', _format_date(entry.get('expires_at')))], entry.get('description')), '']
+        [_role_card(entry['role'], bool(entry.get('reserved')),
+                    [('from', _format_date(entry.get('activates_at'))), ('until', _format_date(entry.get('expires_at')))],
+                    entry.get('description'), marks=format_policy_marks(entry)), '']
         for entry in rbac['roles']
     ]
     permissions = _role_permissions([(entry['role'], bool(entry.get('reserved')), permissions_by_role.get(entry['role'], [])) for entry in rbac['roles']])
     table = format_table([(["ROLE", "PERMISSIONS"], rows)], {0: ROLE_COLUMN, 1: PERMISSIONS_COLUMN}, fitted={1: permissions})
-    echo_fitted(ctx, f"{title}\n{table}")
+    echo_fitted(ctx, '\n'.join([title, table, *policy_footnotes(rbac['roles'])]))
 
 
 @account.command("add")
@@ -844,11 +906,28 @@ def permission_list(ctx: click.Context, role_name: str, detail: bool) -> None:
         did_rows.append([permission_type, cell, operations])
 
     sections = [(["TYPE", "IDENTIFIER", "OPERATION(S)"], did_rows)] if did_rows else []
+    entry = _role_entry(ctx, role_name, ctx.obj.client.list_account_roles(use_issuer_account=True)['roles'])
+    entries = [entry] if entry is not None else []
+    marks = format_policy_marks(entry) if entry is not None else ''
     if not sections:
-        click.echo(f"No permission associated with role '{role_name}'.")
+        click.echo('\n'.join([_fill(f"No permission associated with role '{role_name}'{marks}."), *policy_footnotes(entries)]))
         return
-    output = [_fill(f"Permissions associated with role '{role_name}':"), format_table(sections, {1: IDENTIFIER_COLUMN, 2: PARAMETER_COLUMN})]
-    echo_fitted(ctx, '\n'.join(output))
+    output = [_fill(f"Permissions associated with role '{role_name}'{marks}:"), format_table(sections, {1: IDENTIFIER_COLUMN, 2: PARAMETER_COLUMN})]
+    echo_fitted(ctx, '\n'.join([*output, *policy_footnotes(entries)]))
+
+
+def _role_entry(ctx: click.Context, role_name: str, held: "Iterable[Mapping[str, Any]]") -> "Optional[Mapping[str, Any]]":
+    """
+    The role as listed by the server, to tell how the policy package customises it: among the roles the account holds
+    if it is one of them, among every role otherwise. None if the account may not list every role.
+    """
+    entry = next((entry for entry in held if entry['role'] == role_name), None)
+    if entry is not None:
+        return entry
+    try:
+        return next((entry for entry in ctx.obj.client.list_roles() if entry['role'] == role_name), None)
+    except AccessDenied:
+        return None
 
 
 # --- DIDs -------------------------------------------------------------------------------------
@@ -955,7 +1034,7 @@ def permission_did() -> None:
 @click.argument("role_name")
 @click.argument("did_pattern")
 @click.argument("operations", type=OPERATIONS)
-@click.option("--force", is_flag=True, default=False, help="Even if the role is locked.")
+@click.option("--force", is_flag=True, default=False, help="Even if the role is locked, or if the policy package manages its DID permissions: its next synchronisation then reverts the change.")
 @click.pass_context
 def did_add(ctx: click.Context, role_name: str, did_pattern: str, operations: list[DidOperationType], force: bool) -> None:
     """Set OPERATIONS on DID_PATTERN for ROLE_NAME, replacing them.
@@ -996,7 +1075,7 @@ def did_add(ctx: click.Context, role_name: str, did_pattern: str, operations: li
 @permission_did.command("remove")
 @click.argument("role_name")
 @click.argument("did_pattern")
-@click.option("--force", is_flag=True, default=False, help="Even if the role is locked.")
+@click.option("--force", is_flag=True, default=False, help="Even if the role is locked, or if the policy package manages its DID permissions: its next synchronisation then reverts the change.")
 @click.pass_context
 def did_remove(ctx: click.Context, role_name: str, did_pattern: str, force: bool) -> None:
     """Remove the DID permission of ROLE_NAME on DID_PATTERN.

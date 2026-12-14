@@ -73,8 +73,9 @@ class RoleClient(BaseClient):
         Returns
         -------
             A list of dictionaries, one per role, with the keys `role`, `description`,
-            `assignable`, `locked` and `reserved`. `description` is None for roles
-            without a description.
+            `assignable`, `locked`, `reserved` and `permissions_managed`. `description` is None
+            for roles without a description. `permissions_managed` tells whether the policy package manages the DID
+            permissions of the role, which a change from within Rucio does not outlast.
         """
         url = build_url(choice(self.list_hosts), path=f"{self.ROLES_BASEURL}/")
         response = self._send_request(url, method=HTTPMethod.GET)
