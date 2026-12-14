@@ -32,6 +32,7 @@ from rucio.common.exception import (
     RoleInUse,
     RoleLocked,
     RoleNotFound,
+    RolePermissionsManaged,
     RoleReserved,
 )
 from rucio.common.types import InternalAccount
@@ -520,6 +521,155 @@ def test_sync_roles_from_policy_package_missing_reserved_role(reserved_role, db_
     assert _get_role(reserved_role, db_session)
 
 
+def _did_permissions(role, session):
+    return {entry['did_pattern']: entry['operations'] for entry in core_role.list_role_permissions(role, session=session) if entry['type'] == RolePermissionType.DID.value}
+
+
+@pytest.mark.parametrize('dry_run', [False, True])
+def test_sync_roles_from_policy_package_did_permissions(role_factory, db_session, monkeypatch, dry_run):
+    """
+    ROLE (CORE): Synchronising with the policy package gives an unlocked role listing 'did_permissions' exactly these: each pattern listed gets
+    exactly the operations listed, and the other DID permissions of the role are removed, even if granted from within Rucio; a dry run only reports it.
+    """
+    role = role_factory()
+    for did_pattern, operations in [('mock:kept*', ['read']), ('mock:changed*', ['read']), ('mock:unlisted*', ['read', 'write'])]:
+        core_role.add_role_permission(role, RolePermissionType.DID, {'did_pattern': did_pattern, 'operations': operations}, session=db_session)
+    roles = _policy_package_roles(db_session)
+    roles[role]['did_permissions'] = [
+        {'did_pattern': 'mock:kept*', 'operations': ['read']},
+        {'did_pattern': 'mock:changed*', 'operations': ['write']},
+        {'did_pattern': 'mock:new*', 'operations': []},
+    ]
+    monkeypatch.setattr(core_role.permission, 'get_roles', lambda: roles)
+
+    report = core_role.sync_roles_from_policy_package(dry_run=dry_run, session=db_session)
+
+    assert report['permissions_granted'] == [{'role': role, 'type': 'did', 'did_pattern': 'mock:new*', 'operations': '---'}]
+    assert report['permissions_updated'] == [{'role': role, 'type': 'did', 'did_pattern': 'mock:changed*', 'operations': 'rw-', 'previous_operations': 'r--'}]
+    assert report['permissions_removed'] == [{'role': role, 'type': 'did', 'did_pattern': 'mock:unlisted*', 'operations': 'rw-'}]
+    if dry_run:
+        assert _did_permissions(role, db_session) == {'mock:kept*': ['read'], 'mock:changed*': ['read'], 'mock:unlisted*': ['read', 'write']}
+    else:
+        assert _did_permissions(role, db_session) == {'mock:kept*': ['read'], 'mock:changed*': ['read', 'write'], 'mock:new*': []}
+
+
+def test_sync_roles_from_policy_package_did_permission_dropped(role_factory, db_session, monkeypatch):
+    """ROLE (CORE): A DID permission the policy package stops listing for a role is removed by the next synchronisation."""
+    role = role_factory()
+    roles = _policy_package_roles(db_session)
+    roles[role]['did_permissions'] = [{'did_pattern': 'mock:a*', 'operations': ['read']}, {'did_pattern': 'mock:b*', 'operations': ['read']}]
+    monkeypatch.setattr(core_role.permission, 'get_roles', lambda: roles)
+    core_role.sync_roles_from_policy_package(session=db_session)
+    assert _did_permissions(role, db_session) == {'mock:a*': ['read'], 'mock:b*': ['read']}
+
+    roles[role]['did_permissions'] = [{'did_pattern': 'mock:a*', 'operations': ['read']}]
+    report = core_role.sync_roles_from_policy_package(session=db_session)
+
+    assert report['permissions_removed'] == [{'role': role, 'type': 'did', 'did_pattern': 'mock:b*', 'operations': 'r--'}]
+    assert _did_permissions(role, db_session) == {'mock:a*': ['read']}
+
+
+@pytest.mark.parametrize('dry_run', [False, True])
+def test_sync_roles_from_policy_package_did_permissions_of_other_roles(role_factory, db_session, monkeypatch, dry_run):
+    """
+    ROLE (CORE): Synchronising with the policy package grants its DID permissions to a role it creates and removes them all from a role listing
+    none, but leaves alone those of a role which does not list 'did_permissions', and those of a locked role, which it reports as not applied.
+    """
+    created = role_factory(add=False)
+    emptied, locked, not_listed = role_factory(), role_factory(locked=True), role_factory()
+    for role in (emptied, locked, not_listed):
+        core_role.add_role_permission(role, RolePermissionType.DID, {'did_pattern': 'mock:held*', 'operations': ['read']}, force=True, session=db_session)
+    roles = _policy_package_roles(db_session)
+    roles[created] = {'description': None, 'did_permissions': [{'did_pattern': 'mock:new*', 'operations': ['read']}]}
+    roles[emptied]['did_permissions'] = []
+    roles[locked]['did_permissions'] = []
+    monkeypatch.setattr(core_role.permission, 'get_roles', lambda: roles)
+
+    report = core_role.sync_roles_from_policy_package(dry_run=dry_run, session=db_session)
+
+    assert report['permissions_granted'] == [{'role': created, 'type': 'did', 'did_pattern': 'mock:new*', 'operations': 'r--'}]
+    assert report['permissions_removed'] == [{'role': emptied, 'type': 'did', 'did_pattern': 'mock:held*', 'operations': 'r--'}]
+    assert report['permissions_not_applied'] == [locked]
+    assert _did_permissions(locked, db_session) == _did_permissions(not_listed, db_session) == {'mock:held*': ['read']}
+    assert _did_permissions(emptied, db_session) == ({'mock:held*': ['read']} if dry_run else {})
+    if not dry_run:
+        assert _did_permissions(created, db_session) == {'mock:new*': ['read']}
+
+
+def test_role_permissions_managed_by_policy_package(role_factory, db_session, monkeypatch, caplog):
+    """
+    ROLE (CORE): The DID permissions of an unlocked role listing 'did_permissions' in the policy package can be granted or removed from
+    within Rucio only with force, with a warning, and the next synchronisation reverts the change; those of a role not listing them,
+    and those of a locked role, which is not synchronised, are not concerned.
+    """
+    managed, not_listed, locked = role_factory(), role_factory(), role_factory(locked=True)
+    core_role.add_role_permission(managed, RolePermissionType.DID, {'did_pattern': 'mock:held*', 'operations': ['read']}, session=db_session)
+    roles = _policy_package_roles(db_session)
+    roles[managed]['did_permissions'] = [{'did_pattern': 'mock:held*', 'operations': ['read']}]
+    roles[locked]['did_permissions'] = []
+    monkeypatch.setattr(core_role.permission, 'get_roles', lambda: roles)
+
+    with pytest.raises(RolePermissionsManaged):
+        core_role.add_role_permission(managed, RolePermissionType.DID, {'did_pattern': 'mock:new*', 'operations': ['read']}, session=db_session)
+    with pytest.raises(RolePermissionsManaged):
+        core_role.delete_role_permission(managed, RolePermissionType.DID, {'did_pattern': 'mock:held*'}, session=db_session)
+    assert _did_permissions(managed, db_session) == {'mock:held*': ['read']}
+
+    caplog.clear()
+    core_role.add_role_permission(managed, RolePermissionType.DID, {'did_pattern': 'mock:new*', 'operations': ['read']}, force=True, session=db_session)
+    core_role.delete_role_permission(managed, RolePermissionType.DID, {'did_pattern': 'mock:held*'}, force=True, session=db_session)
+    assert _did_permissions(managed, db_session) == {'mock:new*': ['read']}
+    assert sum('reverts it' in record.getMessage() for record in caplog.records) == 2
+
+    report = core_role.sync_roles_from_policy_package(session=db_session)
+    assert report['permissions_granted'] == [{'role': managed, 'type': 'did', 'did_pattern': 'mock:held*', 'operations': 'r--'}]
+    assert report['permissions_removed'] == [{'role': managed, 'type': 'did', 'did_pattern': 'mock:new*', 'operations': 'r--'}]
+    assert _did_permissions(managed, db_session) == {'mock:held*': ['read']}
+
+    core_role.add_role_permission(not_listed, RolePermissionType.DID, {'did_pattern': 'mock:new*', 'operations': ['read']}, session=db_session)
+    core_role.delete_role_permission(not_listed, RolePermissionType.DID, {'did_pattern': 'mock:new*'}, session=db_session)
+    core_role.add_role_permission(locked, RolePermissionType.DID, {'did_pattern': 'mock:new*', 'operations': ['read']}, force=True, session=db_session)
+    core_role.delete_role_permission(locked, RolePermissionType.DID, {'did_pattern': 'mock:new*'}, force=True, session=db_session)
+    assert _did_permissions(not_listed, db_session) == _did_permissions(locked, db_session) == {}
+
+
+def test_list_roles_permissions_managed(random_account, reserved_role, role_factory, db_session, monkeypatch):
+    """
+    ROLE (CORE): The roles, also those of an account, are listed with whether the policy package manages their DID permissions:
+    only for an unlocked role whose definition lists 'did_permissions', even an empty list, not for a locked or a reserved role.
+    """
+    managed, not_listed, locked = role_factory(), role_factory(), role_factory(locked=True)
+    roles = _policy_package_roles(db_session)
+    roles[managed]['did_permissions'] = []
+    roles[locked]['did_permissions'] = []
+    roles[reserved_role]['did_permissions'] = []
+    monkeypatch.setattr(core_role.permission, 'get_roles', lambda: roles)
+    expected = {managed: True, not_listed: False, locked: False, reserved_role: False}
+
+    listed = {entry['role']: entry['permissions_managed'] for entry in core_role.list_roles(session=db_session)}
+    assert {role: listed[role] for role in expected} == expected
+
+    for role in expected:
+        core_role.add_account_role(random_account, role, force=True, session=db_session)
+    assert {entry['role']: entry['permissions_managed'] for entry in core_role.list_account_roles(random_account, session=db_session)} == expected
+
+    # unlocking the locked role lets the policy package manage its DID permissions
+    core_role.update_role(locked, locked=False, session=db_session)
+    assert _get_role(locked, db_session)['permissions_managed']
+
+
+@pytest.mark.parametrize('did_patterns', [['mock:*raw'], ['mock', 'mock:*']], ids=['invalid', 'same once normalised'])
+def test_sync_roles_from_policy_package_invalid_did_permissions(role_factory, db_session, monkeypatch, did_patterns):
+    """ROLE (CORE): Synchronising with a policy package listing an invalid DID pattern, or the same one twice once normalised, is refused."""
+    role = role_factory()
+    roles = _policy_package_roles(db_session)
+    roles[role]['did_permissions'] = [{'did_pattern': did_pattern, 'operations': ['read']} for did_pattern in did_patterns]
+    monkeypatch.setattr(core_role.permission, 'get_roles', lambda: roles)
+
+    with pytest.raises(InputValidationError):
+        core_role.sync_roles_from_policy_package(session=db_session)
+
+
 @pytest.mark.parametrize('dry_run', [False, True])
 @pytest.mark.parametrize('as_list', [False, True])
 def test_sync_account_roles_from_idp(random_account, role_factory, db_session, dry_run, as_list):
@@ -605,6 +755,45 @@ def test_add_reserved_role_rest(rest_client, auth_token):
     assert response.status_code == 403
 
 
+@pytest.mark.parametrize('definition, expected', [
+    ({}, None),
+    ({'did_permissions': []}, []),
+    ({'did_permissions': [
+        {'pattern': ' data:* ', 'operations': 'r'},
+        {'pattern': 'data:raw*', 'operations': 'wr'},
+        {'pattern': 'data:tmp*', 'operations': 'drw'},
+        {'pattern': 'data:secret*', 'operations': 'NONE'},
+    ]}, [
+        {'did_pattern': 'data:*', 'operations': ['read']},
+        {'did_pattern': 'data:raw*', 'operations': ['read', 'write']},
+        {'did_pattern': 'data:tmp*', 'operations': ['read', 'write', 'delete']},
+        {'did_pattern': 'data:secret*', 'operations': []},
+    ]),
+], ids=['not listed', 'no permission', 'permissions'])
+def test_parse_roles_did_permissions(definition, expected):
+    """ROLE (CORE): A policy package role lists its DID permissions with the letters of the CLI, or 'none'; without 'did_permissions' it lists none (None)."""
+    assert permission._parse_roles([dict(definition, name='user')], 'policy.role')['user']['did_permissions'] == expected
+
+
+@pytest.mark.parametrize('definition', [
+    {'did_permissions': 'data:*'},
+    {'did_permissions': ['data:*']},
+    {'did_permissions': [{'pattern': 'data:*'}]},
+    {'did_permissions': [{'pattern': 'data:*', 'operations': 'r', 'expires_at': None}]},
+    {'did_permissions': [{'pattern': ' ', 'operations': 'r'}]},
+    {'did_permissions': [{'pattern': 'data:*', 'operations': ''}]},
+    {'did_permissions': [{'pattern': 'data:*', 'operations': 'rw-'}]},
+    {'did_permissions': [{'pattern': 'data:*', 'operations': 'x'}]},
+    {'did_permissions': [{'pattern': 'data:*', 'operations': ['read']}]},
+    {'did_permissions': [{'pattern': 'data:*', 'operations': 'r'}, {'pattern': 'data:*', 'operations': 'rw'}]},
+], ids=['permissions not a list', 'permission not a mapping', 'no operations', 'unknown key', 'empty pattern',
+        'empty operations', 'dashes', 'unknown letter', 'operations as a list', 'pattern twice'])
+def test_parse_roles_invalid_did_permissions(definition):
+    """ROLE (CORE): A policy package role whose DID permissions are malformed is refused."""
+    with pytest.raises(ErrorLoadingPolicyPackage):
+        permission._parse_roles([dict(definition, name='user')], 'policy.role')
+
+
 @pytest.fixture
 def policy_role_module(monkeypatch):
     """Serve a fake policy package with an empty role module, and an empty role cache, for the test."""
@@ -624,8 +813,8 @@ def test_load_roles(policy_role_module, roles):
     """ROLE (CORE): The roles are loaded from the role module of the policy package, as a mapping of name to definition or as a list of definitions carrying their name."""
     policy_role_module.roles = roles
     assert permission.get_roles() == {
-        'analysts': {'description': 'Analysts'},
-        'production': {'description': None},
+        'analysts': {'description': 'Analysts', 'did_permissions': None},
+        'production': {'description': None, 'did_permissions': None},
     }
 
 
