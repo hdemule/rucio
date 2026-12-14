@@ -24,7 +24,7 @@ from rucio.common import config, exception
 from rucio.common.constants import DEFAULT_VO
 from rucio.common.plugins import check_policy_module_version
 from rucio.common.policy import get_policy
-from rucio.db.sqla.constants import DatabaseOperationType
+from rucio.db.sqla.constants import DatabaseOperationType, DidOperationType
 from rucio.db.sqla.session import db_session
 
 if TYPE_CHECKING:
@@ -41,6 +41,11 @@ permission_modules = {}
 
 # role definitions of the instance, loaded on demand from the policy package, None until loaded
 role_definitions: Optional[dict[str, dict[str, Any]]] = None
+
+# the letters giving the operations of a DID permission of a policy package role, as in the CLI, see `_parse_did_permissions`
+DID_PERMISSION_LETTERS = {operation.value[0]: operation.value for operation in DidOperationType}
+# the operations of a DID permission granting none
+DID_PERMISSION_NONE = 'none'
 
 try:
     multivo = config.config_get_bool('common', 'multi_vo')
@@ -167,8 +172,9 @@ def _parse_roles(roles: Any, module_name: str) -> dict[str, dict[str, Any]]:
     The `roles` attribute of a policy package role module may either be a mapping of
     role name to role definition, or a sequence of role definitions carrying their own
     'name' key. Both are normalised into a mapping of role name to a definition holding
-    a 'description' of the role. The policy package only defines the role and its description; its
-    permissions and account assignments are managed from within Rucio, see
+    a 'description' and the 'did_permissions' of the role, see :func:`_parse_did_permissions`. The policy
+    package defines the role, its description and, optionally, its DID permissions, which it then manages alone;
+    its account assignments are managed from within Rucio, see
     :func:`rucio.core.role.sync_roles_from_policy_package`.
 
     :param roles: The `roles` attribute as defined by the policy package.
@@ -200,7 +206,60 @@ def _parse_roles(roles: Any, module_name: str) -> dict[str, dict[str, Any]]:
 
         parsed[name] = {
             'description': definition.get('description'),
+            'did_permissions': _parse_did_permissions(definition.get('did_permissions'), name, module_name),
         }
+
+    return parsed
+
+
+def _parse_did_permissions(did_permissions: Any, role: str, module_name: str) -> Optional[list[dict[str, Any]]]:
+    """
+    Normalise the DID permissions a policy package defines for a role.
+
+    Each permission is a mapping with a 'pattern', the DID pattern it is granted on, and its 'operations', given as in
+    the CLI: letters among r(ead), w(rite) and d(elete), in any order, e.g. 'r', 'rw' or 'rwd', or 'none' (case
+    insensitive) to grant no operation. The operations are levels, see :mod:`rucio.core.role`: 'w' grants read and
+    write as 'rw' does. The patterns themselves are validated when the roles are synchronised, see
+    :func:`rucio.core.role.sync_roles_from_policy_package`.
+
+    :param did_permissions: The DID permissions as defined by the policy package, or None if it defines none.
+    :param role: The name of the role, used for error messages.
+    :param module_name: The name of the role module, used for error messages.
+    :returns: None if the role lists no 'did_permissions', so that its DID permissions are managed from within Rucio,
+              otherwise the permissions, each with its 'did_pattern' and the names of its 'operations' (e.g.
+              ['read', 'write']), possibly none: the DID permissions of the role are then exactly these.
+    :raises ErrorLoadingPolicyPackage: If the permissions are not a sequence of well-formed permissions, or if a
+                                       pattern is given more than once.
+    """
+    if did_permissions is None:
+        return None
+
+    source = "'did_permissions' of role '%s'" % role
+    if isinstance(did_permissions, (str, bytes)) or not isinstance(did_permissions, Sequence):
+        raise exception.ErrorLoadingPolicyPackage(
+            "%s: %s must be a sequence of permissions, got '%s'" % (module_name, source, type(did_permissions).__name__))
+
+    parsed: list[dict[str, Any]] = []
+    for did_permission in did_permissions:
+        if not isinstance(did_permission, Mapping) or set(did_permission) != {'pattern', 'operations'}:
+            raise exception.ErrorLoadingPolicyPackage(
+                "%s: each permission of %s must be a mapping with a 'pattern' and its 'operations', got %r" % (module_name, source, did_permission))
+
+        pattern, operations = did_permission['pattern'], did_permission['operations']
+        if not isinstance(pattern, str) or not pattern.strip():
+            raise exception.ErrorLoadingPolicyPackage("%s: each 'pattern' of %s must be a non-empty DID pattern, got %r" % (module_name, source, pattern))
+        pattern = pattern.strip()
+        if any(permission['did_pattern'] == pattern for permission in parsed):
+            raise exception.ErrorLoadingPolicyPackage("%s: pattern '%s' is given more than once in %s" % (module_name, pattern, source))
+
+        if isinstance(operations, str) and operations.lower() == DID_PERMISSION_NONE:
+            operations = ''
+        elif not isinstance(operations, str) or not operations or not set(operations) <= set(DID_PERMISSION_LETTERS):
+            raise exception.ErrorLoadingPolicyPackage(
+                "%s: the 'operations' of pattern '%s' in %s must be letters among %s, e.g. 'r', 'rw' or 'rwd', or '%s', got %r"
+                % (module_name, pattern, source, ", ".join(DID_PERMISSION_LETTERS), DID_PERMISSION_NONE, operations))
+
+        parsed.append({'did_pattern': pattern, 'operations': [name for letter, name in DID_PERMISSION_LETTERS.items() if letter in operations]})
 
     return parsed
 
@@ -254,7 +313,7 @@ def get_roles() -> dict[str, dict[str, Any]]:
 
     The definitions are loaded from the policy package on first use and cached afterwards.
 
-    :returns: A dictionary mapping role name to its definition, each holding its 'description'.
+    :returns: A dictionary mapping role name to its definition, each holding a 'description' and its 'did_permissions'.
               Empty if the instance has no policy-defined roles.
     """
     if role_definitions is None:

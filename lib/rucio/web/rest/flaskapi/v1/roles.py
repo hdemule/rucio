@@ -29,6 +29,7 @@ from rucio.common.exception import (
     RoleLocked,
     RoleNotFound,
     RolePermissionNotFound,
+    RolePermissionsManaged,
     RoleReserved,
 )
 from rucio.common.utils import render_json
@@ -113,6 +114,11 @@ class RoleList(ErrorHandlingMethodView):
                         type: boolean
                       locked:
                         description: "Whether the role can only be altered or deleted with `force`."
+                        type: boolean
+                      permissions_managed:
+                        description: |
+                          Whether the policy package manages the DID permissions of the role: it defines them and the role is
+                          not locked, so that a change made from within Rucio takes `force` and is reverted by the next synchronisation.
                         type: boolean
           401:
             description: "Invalid Auth Token"
@@ -464,7 +470,7 @@ class RolePermission(ErrorHandlingMethodView):
           401:
             description: "Invalid Auth Token"
           403:
-            description: "Not allowed to grant the permission, or the role is locked or reserved"
+            description: "Not allowed to grant the permission, or the role is locked or reserved, or the policy package manages its permissions, without force"
           404:
             description: "Role not found"
           409:
@@ -476,7 +482,7 @@ class RolePermission(ErrorHandlingMethodView):
         try:
             add_role_permission(role=role_name, permission_type=permission_type, parameters=_permission_parameters(parameters),
                                 issuer=request.environ['issuer'], force=force, vo=request.environ['vo'])
-        except (AccessDenied, RoleLocked, RoleReserved) as error:
+        except (AccessDenied, RoleLocked, RolePermissionsManaged, RoleReserved) as error:
             return generate_http_error_flask(403, error)
         except InputValidationError as error:
             return generate_http_error_flask(400, error)
@@ -537,7 +543,7 @@ class RolePermission(ErrorHandlingMethodView):
           401:
             description: "Invalid Auth Token"
           403:
-            description: "Not allowed to remove the permission, or the role is locked or reserved"
+            description: "Not allowed to remove the permission, or the role is locked or reserved, or the policy package manages its permissions, without force"
           404:
             description: "Role not found, or the role has no such permission"
         """
@@ -547,7 +553,7 @@ class RolePermission(ErrorHandlingMethodView):
         try:
             removed = delete_role_permission(role=role_name, permission_type=permission_type, parameters=_permission_parameters(parameters),
                                              issuer=request.environ['issuer'], force=force, vo=request.environ['vo'])
-        except (AccessDenied, RoleLocked, RoleReserved) as error:
+        except (AccessDenied, RoleLocked, RolePermissionsManaged, RoleReserved) as error:
             return generate_http_error_flask(403, error)
         except InputValidationError as error:
             return generate_http_error_flask(400, error)
@@ -893,6 +899,9 @@ class AccountRoles(ErrorHandlingMethodView):
                             type: string
                             format: date-time
                             nullable: true
+                          permissions_managed:
+                            description: "Whether the policy package manages the DID permissions of the role, as when listing the roles."
+                            type: boolean
                     permissions:
                       description: "With `detail`: the permissions of the roles, each with its `role`, as the permissions of a role are listed."
                       type: array
