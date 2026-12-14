@@ -20,6 +20,7 @@ from typing import Optional
 import pytest
 from click.testing import CliRunner
 
+from rucio.cli import role as cli_role
 from rucio.cli.command import main
 from rucio.common.exception import RoleNotFound
 from rucio.common.utils import generate_uuid
@@ -235,3 +236,28 @@ def test_role_permission_list_detail(rucio_client, root_account, new_role):
     exitcode, out, err = execute_cli(f"rucio role permission list {new_role} --detail")
     assert exitcode == 0, err
     assert f'{scope}:*' in out and '(no scope currently matches)' in out
+
+
+@pytest.mark.parametrize('entry, expected', [
+    ({'role': 'r', 'permissions_managed': False}, ''),
+    ({'role': 'r', 'permissions_managed': True}, ' (*)'),
+    # a server which does not tell
+    ({'role': 'r'}, ''),
+])
+def test_format_policy_marks(entry, expected):
+    """CLI (ROLE): A role whose DID permissions the policy package manages is marked (*)."""
+    assert cli_role.format_policy_marks(entry) == expected
+
+
+MANAGED = ["(*) DID permissions for this role are managed by the policy package. Any internal modification will be reverted by a policy package synchronization."]
+
+
+@pytest.mark.parametrize('entries, expected', [
+    ([{'role': 'r'}], []),
+    ([{'role': 'r', 'permissions_managed': True}], MANAGED),
+    ([{'role': 'r', 'permissions_managed': True}, {'role': 's', 'permissions_managed': True}], MANAGED),
+])
+def test_policy_footnotes(monkeypatch, entries, expected):
+    """CLI (ROLE): The footnotes explain only the marks shown, once each."""
+    monkeypatch.setattr(cli_role, 'terminal_width', lambda: 200)
+    assert cli_role.policy_footnotes(entries) == expected
