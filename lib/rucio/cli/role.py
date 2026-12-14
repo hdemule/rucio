@@ -78,6 +78,9 @@ def _own_disabled_filters(entry: "Mapping[str, Any]") -> list[str]:
 # The ways the policy package customises a role, in the order their marks are rendered. A server which does not tell,
 # e.g. an older one, shows none.
 POLICY_MARKS: tuple[PolicyMark, ...] = (
+    PolicyMark('*', "DID permissions for this role are managed by the policy package. Any internal modification will be "
+                    "reverted by a policy package synchronization.",
+               lambda entry: bool(entry.get('permissions_managed'))),
     PolicyMark('**', "Some listing filters are disabled for this role by the policy package.",
                lambda entry: bool(_own_disabled_filters(entry)), _own_disabled_filters),
 )
@@ -91,7 +94,7 @@ INSTANCE_WIDE_FILTERS: dict[str, str] = {
 
 def format_policy_marks(entry: "Mapping[str, Any]") -> str:
     """
-    Mark how the policy package customises a role, to put next to its name, e.g. ' (**)', '' if it does not.
+    Mark how the policy package customises a role, to put next to its name, e.g. ' (*)' or ' (* **)', '' if it does not.
 
     :param entry: The role, as listed by the server.
     """
@@ -118,6 +121,8 @@ def policy_footnotes(entries: "Iterable[Mapping[str, Any]]", detailed: bool = Fa
     """
     Explain the marks of :func:`format_policy_marks` under the output, e.g.
 
+        (*)  DID permissions for this role are managed by the policy package. Any internal
+             modification will be reverted by a policy package synchronization.
         (**) Some listing filters are disabled for this role by the policy package.
         The policy package disables some listing filters for every role.
 
@@ -748,13 +753,20 @@ def update(ctx: click.Context, role_name: str, description: Optional[str], assig
     if description is None and assignable is None and locked is None:
         raise click.UsageError("At least one of --description, --assignable or --locked must be given.")
 
-    if locked is False and not _confirm_unlock(ctx, role_name):
+    entry = _role_entry(ctx, role_name, ()) if locked is False else None
+    unlocking = entry is not None and bool(entry.get('locked'))
+    if unlocking and not _confirm_unlock(role_name):
         click.echo("Aborted, the role was not updated.")
         return
 
     with _lock_hint(role_name):
         ctx.obj.client.update_role(role_name, description=description, assignable=assignable, locked=locked, force=force)
     click.echo(f"Role '{role_name}' updated.")
+    # the policy package only manages the DID permissions of a role it defines them for, once the role is unlocked
+    entry = _role_entry(ctx, role_name, ()) if unlocking else None
+    if entry is not None and entry.get('permissions_managed'):
+        click.echo(_fill(f"Note: the policy package defines the DID permissions of role '{role_name}': now that the role is unlocked, "
+                         "the next synchronisation applies them, replacing the current ones."))
 
 
 @role.command("remove")
@@ -774,17 +786,12 @@ def delete(ctx: click.Context, role_name: str, force: bool) -> None:
     click.echo(f"Role '{role_name}' deleted.")
 
 
-def _confirm_unlock(ctx: click.Context, role_name: str) -> bool:
+def _confirm_unlock(role_name: str) -> bool:
     """
-    Explain what unlocking a role implies, and ask for confirmation.
-
-    Always True for a role which is not locked, since there is nothing to unlock.
+    Explain what unlocking a locked role implies, and ask for confirmation.
 
     :returns: True if the caller should proceed, False if the user declined.
     """
-    if not any(entry['role'] == role_name and entry.get('locked') for entry in ctx.obj.client.list_roles()):
-        return True
-
     click.echo(f"You are about to unlock role '{role_name}'. This means that its description, assignable state and associated permissions can be changed, and the role deleted (e.g. by a policy package synchronization).")
 
     return click.confirm(f"Do you really want to unlock role '{role_name}'?")
@@ -1067,7 +1074,7 @@ def permission_did() -> None:
 @click.argument("role_name")
 @click.argument("did_pattern")
 @click.argument("operations", type=OPERATIONS)
-@click.option("--force", is_flag=True, default=False, help="Even if the role is locked.")
+@click.option("--force", is_flag=True, default=False, help="Even if the role is locked, or if the policy package manages its DID permissions: its next synchronisation then reverts the change.")
 @click.pass_context
 def did_add(ctx: click.Context, role_name: str, did_pattern: str, operations: list[DidOperationType], force: bool) -> None:
     """Set OPERATIONS on DID_PATTERN for ROLE_NAME, replacing them.
@@ -1108,7 +1115,7 @@ def did_add(ctx: click.Context, role_name: str, did_pattern: str, operations: li
 @permission_did.command("remove")
 @click.argument("role_name")
 @click.argument("did_pattern")
-@click.option("--force", is_flag=True, default=False, help="Even if the role is locked.")
+@click.option("--force", is_flag=True, default=False, help="Even if the role is locked, or if the policy package manages its DID permissions: its next synchronisation then reverts the change.")
 @click.pass_context
 def did_remove(ctx: click.Context, role_name: str, did_pattern: str, force: bool) -> None:
     """Remove the DID permission of ROLE_NAME on DID_PATTERN.

@@ -51,6 +51,7 @@ from rucio.common.exception import (
     RoleLocked,
     RoleNotFound,
     RolePermissionNotFound,
+    RolePermissionsManaged,
     RoleReserved,
 )
 from rucio.common.schema import get_schema_value
@@ -235,6 +236,47 @@ def _ensure_unlocked(role: str, force: bool, session: "Session", action: str = "
         raise RoleLocked("Role '%s' is locked, so it cannot be %s." % (role, action))
 
 
+def _is_role_locked(role: str, session: "Session") -> bool:
+    """Tell whether a role is locked. False (also) for a role which does not exist."""
+    return bool(session.execute(select(models.Roles.locked).where(models.Roles.role == role)).scalar_one_or_none())
+
+
+def _did_permissions_managed(role: str, locked: bool) -> bool:
+    """
+    Tell whether the policy package manages the DID permissions of a role, see :func:`sync_roles_from_policy_package`: its
+    definition lists `did_permissions`, and the role is neither locked, as a locked role is not synchronised, nor reserved.
+
+    :param role: The role.
+    :param locked: Whether the role is locked.
+    """
+    definition = permission.get_roles().get(role)
+    return definition is not None and definition.get("did_permissions") is not None and not locked and not is_role_reserved(role)
+
+
+def _ensure_permissions_not_managed(role: str, permission_type: RolePermissionType, force: bool, session: "Session") -> None:
+    """
+    Refuse to alter from within Rucio, unless forced, the DID permissions of a role whose policy package definition
+    lists them, see :func:`sync_roles_from_policy_package`: the next synchronisation would revert the change.
+    A forced change is made, with a warning in the log. A locked role is not synchronised, so this does not apply to it.
+
+    :param role: The role whose permissions are about to be altered.
+    :param permission_type: The type of the permissions about to be altered.
+    :param force: Alter the permissions even if the policy package manages them, until its next synchronisation.
+    :param session: The database session.
+    :raises RolePermissionsManaged: If the policy package manages the permissions of this type of the role and `force` is not given.
+    """
+    if permission_type != RolePermissionType.DID or not _did_permissions_managed(role, _is_role_locked(role, session)):
+        return
+    if force:
+        LOGGER.warning("Forced change of the DID permissions of role '%s', which the policy package manages: "
+                       "its next synchronisation of the roles reverts it.", role)
+        return
+    raise RolePermissionsManaged("The DID permissions of role '%s' are managed by the policy package: the next synchronisation of the "
+                                 "roles would revert this change. Change them in the policy package, lock the role so that the "
+                                 "policy package no longer manages it, or force the change, which lasts until the next "
+                                 "synchronisation." % role)
+
+
 def _role_not_assignable(role: str, session: "Session") -> bool:
     """Tell whether a role is not assignable. False (also) for a role which does not exist."""
     stmt = select(models.Roles.assignable).where(models.Roles.role == role)
@@ -278,12 +320,13 @@ def is_role_reserved(role: str) -> bool:
 def list_roles(session: "Session") -> list[dict[str, Any]]:
     """
     List all roles defined in the system, together with their description, assignable, locked and reserved state,
+    `permissions_managed`: whether the policy package manages their DID permissions, see :func:`_did_permissions_managed`,
     and `filters_disabled_by`: the filters the policy package disables for their holders, by where they come from, see :func:`_filters_disabled_by`.
     """
     stmt = select(models.Roles.role, models.Roles.description, models.Roles.assignable, models.Roles.locked).order_by(models.Roles.role)
     return [
         {"role": role, "description": description, "assignable": assignable, "locked": locked, "reserved": is_role_reserved(role),
-         "filters_disabled_by": _filters_disabled_by(role)}
+         "permissions_managed": _did_permissions_managed(role, locked), "filters_disabled_by": _filters_disabled_by(role)}
         for role, description, assignable, locked in session.execute(stmt).all()
     ]
 
@@ -427,21 +470,22 @@ def _remove_accounts_from_role(role: str, *, session: "Session") -> int:
 def list_account_roles(account: "InternalAccount", session: "Session") -> list[dict[str, Any]]:
     """
     List the roles assigned to an account, together with their activation and expiry dates, description and reserved state,
-    and `filters_disabled_by`, as :func:`list_roles` does.
+    `permissions_managed` and `filters_disabled_by`, as :func:`list_roles` does.
 
     An `expires_at` of None means that the assignment does not expire. An assignment whose `activates_at`
     is in the future is listed, although it does not grant the role yet.
     """
     stmt = (
-        select(models.AccountRoleAssociation.role, models.AccountRoleAssociation.activates_at, models.AccountRoleAssociation.expires_at, models.Roles.description)
+        select(models.AccountRoleAssociation.role, models.AccountRoleAssociation.activates_at, models.AccountRoleAssociation.expires_at,
+               models.Roles.description, models.Roles.locked)
         .join(models.Roles, models.Roles.role == models.AccountRoleAssociation.role)
         .where(models.AccountRoleAssociation.account == account)
         .order_by(models.AccountRoleAssociation.role)
     )
     return [
         {"role": role, "activates_at": activates_at, "expires_at": expires_at, "description": description, "reserved": is_role_reserved(role),
-         "filters_disabled_by": _filters_disabled_by(role)}
-        for role, activates_at, expires_at, description in session.execute(stmt).all()
+         "permissions_managed": _did_permissions_managed(role, locked), "filters_disabled_by": _filters_disabled_by(role)}
+        for role, activates_at, expires_at, description, locked in session.execute(stmt).all()
     ]
 
 
@@ -1095,13 +1139,15 @@ def add_role_permission(
     :param permission_type: The type of the permission, e.g. `RolePermissionType.DID`.
     :param parameters: The target of the permission under the key its type names it by, e.g. 'did_pattern',
                        and its parameters, see the `PermissionTypeHandler` of the type.
-    :param force: Grant the permission even if the role is locked.
+    :param force: Grant the permission even if the role is locked, or if the policy package manages the permissions of
+                  this type of the role, in which case its next synchronisation reverts it.
     :param session: The database session.
     :raises InputValidationError: If the permission type, the target or a parameter is not valid.
     :raises RoleLocked: If the role is locked and `force` is not given.
     :raises RoleNotFound: If the role does not exist.
     :raises Duplicate: If the same permission is granted concurrently.
     :raises RoleReserved: If the role is reserved, whether or not `force` is given.
+    :raises RolePermissionsManaged: If the policy package manages the permissions of this type of the role and `force` is not given.
     """
     handler = _permission_handler(permission_type)
     target, parameters = _split_target(handler, parameters)
@@ -1110,6 +1156,7 @@ def add_role_permission(
     if is_role_reserved(role):
         raise RoleReserved("Role '%s' is reserved, so no permission can be granted to it." % role)
     _ensure_unlocked(role, force, session)
+    _ensure_permissions_not_managed(role, handler.permission_type, force, session)
 
     try:
         handler.add(role, target, parameters, session=session)
@@ -1137,13 +1184,15 @@ def delete_role_permission(
     :param permission_type: The type of the permissions, e.g. `RolePermissionType.DID`.
     :param parameters: The target of the permissions under the key its type names it by, e.g. 'did_pattern',
                        and the parameters identifying them, see the `PermissionTypeHandler` of the type.
-    :param force: Remove the permissions even if the role is locked.
+    :param force: Remove the permissions even if the role is locked, or if the policy package manages the permissions of
+                  this type of the role, in which case its next synchronisation reverts it.
     :param session: The database session.
     :returns: The number of permissions removed.
     :raises InputValidationError: If the permission type, the target or a parameter is not valid.
     :raises RoleLocked: If the role is locked and `force` is not given.
     :raises RolePermissionNotFound: If the role does not have any such permission.
     :raises RoleReserved: If the role is reserved, whether or not `force` is given.
+    :raises RolePermissionsManaged: If the policy package manages the permissions of this type of the role and `force` is not given.
     """
     handler = _permission_handler(permission_type)
     target, parameters = _split_target(handler, parameters)
@@ -1152,6 +1201,7 @@ def delete_role_permission(
     if is_role_reserved(role):
         raise RoleReserved("Role '%s' is reserved, so no permission can be removed from it." % role)
     _ensure_unlocked(role, force, session)
+    _ensure_permissions_not_managed(role, handler.permission_type, force, session)
 
     removed = handler.remove(role, target, parameters, session=session)
     if not removed:
@@ -1325,27 +1375,40 @@ def sync_roles_from_policy_package(dry_run: bool = False, *, session: "Session")
     """
     Synchronise the roles of Rucio with the roles defined by the policy package.
 
-    The policy package is the source of truth for the description of the roles it defines, not for
-    their permissions or their account assignments, which are managed from within Rucio:
+    The policy package is the source of truth for the description of the roles it defines, and for the
+    DID permissions of those which list `did_permissions`, not for their account assignments, which are
+    managed from within Rucio. An unlocked role is one the policy package may modify:
 
     - a role it defines which does not exist yet is created, unlocked and assignable;
     - a role it defines which exists and is not locked has its description brought in line with it;
+    - a role it defines with `did_permissions`, which is created or not locked, gets exactly these DID
+      permissions: the patterns listed are granted exactly the operations listed, and the other DID
+      permissions of the role are removed, all of them if the list is empty. These DID permissions are
+      then managed by the policy package: a change from within Rucio needs force, and is reverted by
+      the next synchronisation, see :func:`_ensure_permissions_not_managed`. A role it defines
+      without `did_permissions` keeps its DID permissions, which are managed from within Rucio;
     - a role it does not define which is not locked is deleted, with its permissions and account
       assignments, even if it was created by hand;
     - a locked role (`locked` True) or a reserved role (see `RESERVED_ROLES`) is never touched,
-      whether the policy package defines it or not.
+      whether the policy package defines it or not. A locked role whose `did_permissions` are thus
+      not applied is reported in `permissions_not_applied`.
 
     Nothing is committed here: the transaction of the caller applies all of it or none of it.
 
     :param dry_run: Only report what the synchronisation would do, without writing to the database.
     :param session: The database session.
     :returns: The report of the synchronisation: `dry_run`, the names of the roles `created`, `deleted`,
-              `unchanged`, and left untouched because `locked` or `reserved`, the roles `updated` with their
-              `previous_description` and `description`, and a one-line `summary`.
+              left with their description `unchanged`, and left untouched because `locked` or `reserved`, the
+              roles `updated` with their `previous_description` and `description`, the DID permissions
+              `permissions_granted`, `permissions_updated` and `permissions_removed` (see
+              :func:`_sync_role_did_permissions`), the locked roles whose DID permissions were
+              `permissions_not_applied`, and a one-line `summary`.
+    :raises InputValidationError: If a DID pattern the policy package lists is not valid, or is listed twice for a role.
     """
     defined = permission.get_roles()
     current = {entry["role"]: entry for entry in list_roles(session=session)}
-    report: dict[str, Any] = {"dry_run": dry_run, "created": [], "updated": [], "deleted": [], "unchanged": [], "locked": [], "reserved": []}
+    report: dict[str, Any] = {"dry_run": dry_run, "created": [], "updated": [], "deleted": [], "unchanged": [], "locked": [], "reserved": [],
+                              "permissions_granted": [], "permissions_updated": [], "permissions_removed": [], "permissions_not_applied": []}
 
     for role in sorted(set(defined) | set(current)):
         description = _normalize_description(defined[role].get("description")) if role in defined else None
@@ -1355,24 +1418,88 @@ def sync_roles_from_policy_package(dry_run: bool = False, *, session: "Session")
             report["created"].append(role)
             if not dry_run:
                 session.add(models.Roles(role=role, description=description, assignable=True, locked=False))
+                # the permissions of the role, granted below, reference it
+                session.flush()
+            _sync_role_did_permissions(role, defined[role], dry_run, report, session=session)
         elif current[role]["locked"]:
             report["locked"].append(role)
+            if role in defined and defined[role].get("did_permissions") is not None:
+                report["permissions_not_applied"].append(role)
         elif role not in defined:
             report["deleted"].append(role)
             if not dry_run:
                 _remove_accounts_from_role(role, session=session)
-        elif current[role]["description"] != description:
-            report["updated"].append({"role": role, "previous_description": current[role]["description"], "description": description})
-            if not dry_run:
-                session.execute(update(models.Roles).where(models.Roles.role == role).values(description=description))
         else:
-            report["unchanged"].append(role)
+            if current[role]["description"] != description:
+                report["updated"].append({"role": role, "previous_description": current[role]["description"], "description": description})
+                if not dry_run:
+                    session.execute(update(models.Roles).where(models.Roles.role == role).values(description=description))
+            else:
+                report["unchanged"].append(role)
+            _sync_role_did_permissions(role, defined[role], dry_run, report, session=session)
 
     create, update_, delete_, leave = ("would create", "update", "delete", "leave") if dry_run else ("created", "updated", "deleted", "left")
-    report["summary"] = "Summary: %s %d role(s), %s %d, %s %d, %s %d unchanged; %d locked and %d reserved role(s) left untouched." % (
+    grant, remove = ("would grant", "remove") if dry_run else ("granted", "removed")
+    report["summary"] = ("Summary: %s %d role(s), %s %d, %s %d, %s %d unchanged; %d locked and %d reserved role(s) left untouched; "
+                         "%s %d DID permission(s), %s %d, %s %d; DID permissions of %d locked role(s) not applied.") % (
         create, len(report["created"]), update_, len(report["updated"]), delete_, len(report["deleted"]),
-        leave, len(report["unchanged"]), len(report["locked"]), len(report["reserved"]))
+        leave, len(report["unchanged"]), len(report["locked"]), len(report["reserved"]),
+        grant, len(report["permissions_granted"]), update_, len(report["permissions_updated"]), remove, len(report["permissions_removed"]),
+        len(report["permissions_not_applied"]))
     return report
+
+
+def _sync_role_did_permissions(role: str, definition: "Mapping[str, Any]", dry_run: bool, report: dict[str, Any], *, session: "Session") -> None:
+    """
+    Bring the DID permissions of a role in line with those the policy package lists for it, see :func:`sync_roles_from_policy_package`.
+
+    Nothing is done if the policy package lists no `did_permissions` for the role. Otherwise each DID pattern it lists
+    gets exactly the operations it lists, and the DID patterns of the role it does not list are removed, whoever
+    granted them. What is (or, in a dry run, would be) done is added to the report: to `permissions_granted`
+    for a pattern the role had no permission on, to `permissions_updated` for a pattern whose operations change, with
+    their `previous_operations`, and to `permissions_removed`, each with its `role`, permission `type`, `did_pattern`
+    and `operations` as the letters of the CLI, e.g. 'rw-'.
+
+    :param role: The role, which exists or, in a dry run, would be created.
+    :param definition: The definition of the role in the policy package, see :func:`rucio.core.permission.get_roles`.
+    :param dry_run: Only report what would be done, without writing to the database.
+    :param report: The report of the synchronisation, completed here.
+    :param session: The database session.
+    :raises InputValidationError: If a DID pattern is not valid, or is listed twice once brought to the form it is stored in.
+    """
+    listed = definition.get("did_permissions")
+    if listed is None:
+        return
+
+    handler = _PERMISSION_HANDLERS[RolePermissionType.DID]
+    current = {entry[handler.target_attribute]: frozenset(DidOperationType(operation) for operation in entry[OPERATIONS])
+               for entry in handler.list_permissions(role, session=session)}
+
+    wanted: dict[str, dict[str, Any]] = {}
+    for entry in listed:
+        did_pattern = handler.normalize_target(entry["did_pattern"])
+        if did_pattern in wanted:
+            raise InputValidationError("Role '%s' of the policy package lists DID pattern '%s' more than once." % (role, did_pattern))
+        wanted[did_pattern] = handler.normalize_parameters({OPERATIONS: entry["operations"]}, removing=False)
+
+    def _entry(did_pattern: str, operations: "Iterable[DidOperationType]") -> dict[str, Any]:
+        return {"role": role, "type": RolePermissionType.DID.value, "did_pattern": did_pattern, "operations": _describe_operations(operations, DidOperationType)}
+
+    for did_pattern, parameters in sorted(wanted.items()):
+        if did_pattern not in current:
+            report["permissions_granted"].append(_entry(did_pattern, parameters[OPERATIONS]))
+        elif current[did_pattern] != parameters[OPERATIONS]:
+            report["permissions_updated"].append(dict(_entry(did_pattern, parameters[OPERATIONS]),
+                                                      previous_operations=_describe_operations(current[did_pattern], DidOperationType)))
+        else:
+            continue
+        if not dry_run:
+            handler.add(role, did_pattern, parameters, session=session)
+
+    for did_pattern in sorted(set(current) - set(wanted)):
+        report["permissions_removed"].append(_entry(did_pattern, current[did_pattern]))
+        if not dry_run:
+            handler.remove(role, did_pattern, {}, session=session)
 
 
 # ----------------------------------------------------------------------------------------------
