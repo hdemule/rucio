@@ -29,6 +29,8 @@ from rucio.daemons.hermes import hermes
 from rucio.daemons.judge import cleaner, evaluator, injector, repairer
 from rucio.daemons.reaper import dark_reaper, reaper
 from rucio.daemons.replicarecoverer import suspicious_replica_recoverer
+from rucio.daemons.role import cleaner as role_cleaner
+from rucio.daemons.role import idp_sync, policy_sync
 from rucio.daemons.tracer import kronos
 from rucio.daemons.transmogrifier import transmogrifier
 from rucio.daemons.undertaker import undertaker
@@ -59,6 +61,9 @@ DAEMONS = [
     dark_reaper,
     reaper,
     suspicious_replica_recoverer,
+    role_cleaner,
+    idp_sync,
+    policy_sync,
     kronos,
     transmogrifier,
     undertaker,
