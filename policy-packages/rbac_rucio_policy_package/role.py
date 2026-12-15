@@ -100,9 +100,10 @@ roles = [
         ]
     },
     {
-        "name": "superuser",
-        "description": "Reads every DID of every scope, with all its metadata.",
+        "name": "scope-viewer",
+        "description": "This role deactivates the default filtering of scopes, allowing any user to see all scopes.",
         "disable_filters": ["list_scopes", "get_scopes", "list_scopes_with_account"],
+        "did_permissions": []  # explicitly set to [] to avoid any internal permission management
     },
 ]
 
