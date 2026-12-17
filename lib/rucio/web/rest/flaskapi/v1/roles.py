@@ -22,6 +22,7 @@ from rucio.common.exception import (
     AccessDenied,
     AccountNotFound,
     Duplicate,
+    ErrorLoadingPolicyPackage,
     InputValidationError,
     RoleAssignmentDisabled,
     RoleAssignmentNotFound,
@@ -48,6 +49,7 @@ from rucio.gateway.role import (
     list_roles,
     set_account_role_dates,
     sync_account_roles,
+    sync_roles_from_policy_package,
     update_role,
 )
 from rucio.web.rest.flaskapi.authenticated_bp import AuthenticatedBlueprint
@@ -1034,6 +1036,55 @@ class ExpiredAccountRoles(ErrorHandlingMethodView):
         return Response(render_json(**report), content_type='application/json')
 
 
+class PolicyRoles(ErrorHandlingMethodView):
+    def put(self) -> 'ResponseReturnValue':
+        """
+        ---
+        summary: Synchronise the roles with the policy package
+        description: |
+          Bring the roles of the instance in line with the roles the policy package defines: create the roles it
+          defines which do not exist yet, update the description and the DID permissions it defines of the unlocked
+          ones, and delete the unlocked roles it does not define, with their permissions and assignments.
+          Locked and reserved roles are left untouched. With `dry_run`, only report what would be done.
+        tags:
+          - Role
+        requestBody:
+          content:
+            'application/json':
+              schema:
+                type: object
+                properties:
+                  dry_run:
+                    description: "Only report what the synchronisation would do."
+                    type: boolean
+                    default: false
+        responses:
+          200:
+            description: "The report of the synchronisation: the roles which were (or would be) created, updated, deleted, left unchanged, or left untouched because locked or reserved, the DID permissions granted, updated and removed, and a summary."
+            content:
+              application/json:
+                schema:
+                  type: object
+          401:
+            description: "Invalid Auth Token"
+          403:
+            description: "Not allowed to synchronise the roles with the policy package."
+          500:
+            description: "The policy package cannot be loaded, or defines invalid roles: nothing was changed."
+        """
+        parameters = json_parameters(optional=True)
+        dry_run = param_get_bool(parameters, 'dry_run', default=False)
+
+        try:
+            report = sync_roles_from_policy_package(issuer=request.environ['issuer'], dry_run=dry_run, vo=request.environ['vo'])
+        except AccessDenied as error:
+            return generate_http_error_flask(403, error)
+        except (ErrorLoadingPolicyPackage, InputValidationError) as error:
+            # a fault of the policy package, not of the request: report it as a server error
+            return generate_http_error_flask(500, error)
+        return Response(render_json(**report), content_type='application/json')
+
+
 def warn_if_rbac_disabled(response: Response) -> Response:
     """Log a warning and pass it on to the client whenever a role endpoint is called while RBAC is disabled: roles can still be managed, but grant nothing."""
     if not core_role.is_rbac_enabled():
@@ -1046,6 +1097,7 @@ def blueprint() -> AuthenticatedBlueprint:
     bp = AuthenticatedBlueprint("roles", __name__, url_prefix="/roles")
     # a view per URL rule: the REST API documentation only takes one rule per view
     bp.add_url_rule("/", view_func=RoleList.as_view("role_list"), methods=[HTTPMethod.GET.value])
+    bp.add_url_rule("/", view_func=PolicyRoles.as_view("policy_roles"), methods=[HTTPMethod.PUT.value])
     bp.add_url_rule("/status", view_func=RBACStatus.as_view("rbac_status"), methods=[HTTPMethod.GET.value])
     bp.add_url_rule("/<role_name>", view_func=RoleList.as_view("role"), methods=[HTTPMethod.POST.value, HTTPMethod.PUT.value, HTTPMethod.DELETE.value])
     role_permissions_view = RolePermissions.as_view("role_permissions")
