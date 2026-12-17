@@ -400,6 +400,32 @@ class RoleClient(BaseClient):
         exc_cls, exc_msg = self._get_exception(headers=response.headers, status_code=response.status_code, data=response.content)
         raise exc_cls(exc_msg)
 
+    def sync_roles_from_policy_package(self, dry_run: bool = False) -> dict[str, Any]:
+        """
+        Synchronize the roles of the instance with the roles defined by the policy package.
+
+        The roles the policy package defines are created, or their description and DID permissions updated if
+        they are unlocked; the unlocked roles it does not define are deleted, with their permissions and
+        assignments. Locked and reserved roles are left untouched.
+
+        Parameters
+        ----------
+        dry_run :
+            Only report what the synchronisation would do, without changing anything.
+
+        Returns
+        -------
+            The report of the synchronisation: the roles which were (or would be) created, updated, deleted,
+            left unchanged, or left untouched because locked or reserved, the DID permissions granted, updated
+            and removed, and a one-line summary.
+        """
+        url = build_url(choice(self.list_hosts), path=f"{self.ROLES_BASEURL}/")
+        response = self._send_request(url, method=HTTPMethod.PUT, data=render_json(dry_run=dry_run))
+        if response.status_code == codes.ok:
+            return response.json()
+        exc_cls, exc_msg = self._get_exception(headers=response.headers, status_code=response.status_code, data=response.content)
+        raise exc_cls(exc_msg)
+
     def add_role_permission(self, role: str, permission_type: str, parameters: "Mapping[str, Any]", force: bool = False) -> None:
         """
         Grant a role a permission of a type.
