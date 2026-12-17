@@ -1192,6 +1192,68 @@ def test_sync_account_roles_rest(rest_client, auth_token, policy_role, random_ac
     assert held_roles() == []
 
 
+def test_sync_roles_from_policy_package_rest(rest_client, auth_token, role_factory, db_session, monkeypatch):
+    """ROLE (REST): PUT /roles/ synchronises the roles with the policy package, a dry run only reporting it."""
+    created, deleted = role_factory(add=False), role_factory()
+    db_session.commit()
+
+    def get_roles():
+        # the roles known at the time of the call, so that the roles of other tests are left alone
+        roles = _policy_package_roles(db_session)
+        roles.pop(deleted, None)
+        roles[created] = {'description': 'new'}
+        return roles
+    monkeypatch.setattr(core_role.permission, 'get_roles', get_roles)
+
+    def sync(body):
+        return rest_client.put('/roles/', headers=headers(auth(auth_token)), json=body)
+
+    def known_roles():
+        return {entry['role'] for entry in rest_client.get('/roles/', headers=headers(auth(auth_token))).get_json()}
+
+    response = sync({'dry_run': True})
+    assert response.status_code == 200
+    report = response.get_json()
+    assert report['dry_run'] is True and (report['created'], report['deleted']) == ([created], [deleted]) and report['summary']
+    assert deleted in known_roles() and created not in known_roles()
+
+    response = sync(None)
+    assert response.status_code == 200
+    report = response.get_json()
+    assert report['dry_run'] is False and (report['created'], report['deleted']) == ([created], [deleted])
+    assert created in known_roles() and deleted not in known_roles()
+
+
+def test_sync_roles_from_policy_package_errors_rest(rest_client, auth_token, role_factory, db_session, monkeypatch):
+    """ROLE (REST): PUT /roles/ reports a policy package which cannot be loaded, or defines invalid DID permissions, as a server error (500), changing nothing."""
+    def unloadable():
+        raise ErrorLoadingPolicyPackage('fake_policy', 'The role module is malformed.')
+    monkeypatch.setattr(core_role.permission, 'get_roles', unloadable)
+    response = rest_client.put('/roles/', headers=headers(auth(auth_token)), json={'dry_run': True})
+    assert response.status_code == 500 and response.get_json()['ExceptionClass'] == 'ErrorLoadingPolicyPackage'
+
+    role = role_factory(description='before')
+    db_session.commit()
+
+    def invalid():
+        roles = _policy_package_roles(db_session)
+        roles[role] = {'description': 'after', 'did_permissions': [{'did_pattern': 'mock:*raw', 'operations': ['read']}]}
+        return roles
+    monkeypatch.setattr(core_role.permission, 'get_roles', invalid)
+    response = rest_client.put('/roles/', headers=headers(auth(auth_token)), json={})
+    assert response.status_code == 500 and response.get_json()['ExceptionClass'] == 'InputValidationError'
+    assert _get_role(role, db_session)['description'] == 'before'
+
+
+def test_sync_roles_from_policy_package_route():
+    """ROLE (REST): PUT /roles/ synchronises with the policy package, while a GET there lists the roles and a PUT on a role updates it."""
+    from rucio.web.rest.flaskapi.v1.roles import make_doc
+    adapter = make_doc().url_map.bind('localhost')
+    assert adapter.match('/roles/', method='PUT')[0] == 'roles.policy_roles'
+    assert adapter.match('/roles/', method='GET')[0] == 'roles.role_list'
+    assert adapter.match('/roles/sync', method='PUT') == ('roles.role', {'role_name': 'sync'})
+
+
 @pytest.mark.usefixtures('generic_permission_policy')
 def test_role_management_refused_rest(rest_client, user_token, policy_role, random_account, db_session):
     """ROLE (REST): An account which is neither root nor an admin may not manage the roles (403)."""
@@ -1211,6 +1273,7 @@ def test_role_management_refused_rest(rest_client, user_token, policy_role, rand
         ('delete', f'/roles/{policy_role}/accounts/{account}', {}),
         ('delete', '/roles/accounts/expired', {'dry_run': True}),
         ('put', f'/roles/accounts/{account}', {'roles': [], 'dry_run': True}),
+        ('put', '/roles/', {'dry_run': True}),
     ]
     for method, path, body in calls:
         response = getattr(rest_client, method)(path, headers=headers(auth(user_token)), json=body)
@@ -1231,12 +1294,13 @@ def test_role_management_refused_rest(rest_client, user_token, policy_role, rand
     lambda account, role, vo: gw_role.set_account_role_dates(account, role, issuer=account, expires_at=None, vo=vo),
     lambda account, role, vo: gw_role.clean_expired_account_roles(issuer=account, dry_run=True, vo=vo),
     lambda account, role, vo: gw_role.sync_account_roles(account, [], issuer=account, dry_run=True, vo=vo),
+    lambda account, role, vo: gw_role.sync_roles_from_policy_package(issuer=account, dry_run=True, vo=vo),
     lambda account, role, vo: gw_role.list_role_permissions(role, issuer=account, vo=vo),
     lambda account, role, vo: gw_role.add_role_permission(role, RolePermissionType.DID, {'did_pattern': 'mock:gw*', 'operations': ['read']}, issuer=account, vo=vo),
     lambda account, role, vo: gw_role.delete_role_permission(role, RolePermissionType.DID, {'did_pattern': 'mock:gw*'}, issuer=account, vo=vo),
 ], ids=['list_roles', 'add_role', 'update_role', 'delete_role', 'list_role_accounts', 'add_account_role', 'delete_account_role',
         'set_account_role_activates_at', 'set_account_role_expires_at', 'set_account_role_dates', 'clean_expired_account_roles', 'sync_account_roles',
-        'list_role_permissions', 'add_role_permission', 'delete_role_permission'])
+        'sync_roles_from_policy_package', 'list_role_permissions', 'add_role_permission', 'delete_role_permission'])
 @pytest.mark.parametrize('rbac', [True, False], indirect=True)
 def test_role_management_refused_gateway(policy_role, random_account, db_session, vo, rbac, call):
     """ROLE (GATEWAY): Each role management function refuses an account which is neither root nor an admin, with RBAC enabled or not."""

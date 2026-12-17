@@ -164,6 +164,17 @@ def test_sync_account_roles(rucio_client, new_role, random_account):
     assert rucio_client.list_role_accounts(new_role) == []
 
 
+def test_sync_roles_from_policy_package(rucio_client, new_role):
+    """ROLE (CLIENT): A dry run of the synchronisation with the policy package reports what it would do, changing nothing."""
+    # only a dry run: the policy package of the server is not the test's, a real run could delete the roles of other tests
+    rucio_client.add_role(new_role, locked=False)
+
+    report = rucio_client.sync_roles_from_policy_package(dry_run=True)
+    # no policy package defines this role: unlocked, it would be deleted
+    assert report['dry_run'] is True and new_role in report['deleted'] and report['summary']
+    assert new_role in [entry['role'] for entry in rucio_client.list_roles()]
+
+
 def test_rbac_disabled_warning(caplog):
     """ROLE (CLIENT): While RBAC is disabled on the server, the role requests log its warning, once per client."""
     # a client of its own: another test may already have logged the warning with the shared one
