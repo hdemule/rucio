@@ -145,6 +145,7 @@ def has_permission(issuer: "InternalAccount", action: str, kwargs: dict[str, Any
             'add_role_permission': perm_default,
             'delete_role_permission': perm_default,
             'sync_account_roles': perm_default,
+            'sync_roles_from_policy_package': perm_default,
             'list_dids': perm_read_data,
             'list_parent_dids': perm_read_data,
             'get_did': perm_read_data,
