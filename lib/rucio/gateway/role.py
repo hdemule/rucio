@@ -297,6 +297,24 @@ def clean_expired_account_roles(issuer: str, dry_run: bool = False, vo: str = DE
         return core_role.clean_expired_account_roles(dry_run=dry_run, session=session)
 
 
+def sync_roles_from_policy_package(issuer: str, dry_run: bool = False, vo: str = DEFAULT_VO) -> dict[str, Any]:
+    """
+    Synchronise the roles of Rucio with the roles defined by the policy package.
+
+    :param issuer: The account issuing the command.
+    :param dry_run: Only report what the synchronisation would do, without writing to the database.
+    :param vo: The VO of the issuing account.
+    :returns: The report of the synchronisation, see :func:`rucio.core.role.sync_roles_from_policy_package`.
+    """
+    operation = DatabaseOperationType.READ if dry_run else DatabaseOperationType.WRITE
+    with db_session(operation) as session:
+        auth_result = has_permission(issuer=issuer, vo=vo, action='sync_roles_from_policy_package', kwargs={}, session=session)
+        if not auth_result.allowed:
+            raise AccessDenied('Account %s does not have permission to synchronise the roles with the policy package.' % issuer)
+
+        return core_role.sync_roles_from_policy_package(dry_run=dry_run, session=session)
+
+
 def list_role_permissions(role: str, issuer: str, vo: str = DEFAULT_VO) -> list[dict[str, str]]:
     with db_session(DatabaseOperationType.READ) as session:
         auth_result = has_permission(issuer=issuer, vo=vo, action='list_role_permissions', kwargs={'role': role}, session=session)
