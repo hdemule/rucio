@@ -146,6 +146,35 @@ def test_clean_expired_account_roles(rucio_client, new_role, random_account):
     assert rucio_client.list_role_accounts(new_role) == []
 
 
+def test_sync_account_roles(rucio_client, new_role, random_account):
+    """ROLE (CLIENT): The roles of an account are synchronised with those supplied by an IdP, a dry run only reporting it."""
+    account = random_account.external
+    rucio_client.add_role(new_role, locked=False)
+
+    report = rucio_client.sync_account_roles(account, [new_role], dry_run=True)
+    assert report['dry_run'] is True and [entry['role'] for entry in report['added']] == [new_role] and report['summary']
+    assert rucio_client.list_role_accounts(new_role) == []
+
+    report = rucio_client.sync_account_roles(account, {new_role: datetime(2099, 1, 1)})
+    assert report['dry_run'] is False and [entry['role'] for entry in report['added']] == [new_role]
+    assignment, = rucio_client.list_role_accounts(new_role)
+    assert assignment['account'] == account and assignment['expires_at'].startswith(('2099-01-01', 'Thu, 01 Jan 2099'))
+
+    rucio_client.sync_account_roles(account, [])
+    assert rucio_client.list_role_accounts(new_role) == []
+
+
+def test_sync_roles_from_policy_package(rucio_client, new_role):
+    """ROLE (CLIENT): A dry run of the synchronisation with the policy package reports what it would do, changing nothing."""
+    # only a dry run: the policy package of the server is not the test's, a real run could delete the roles of other tests
+    rucio_client.add_role(new_role, locked=False)
+
+    report = rucio_client.sync_roles_from_policy_package(dry_run=True)
+    # no policy package defines this role: unlocked, it would be deleted
+    assert report['dry_run'] is True and new_role in report['deleted'] and report['summary']
+    assert new_role in [entry['role'] for entry in rucio_client.list_roles()]
+
+
 def test_rbac_disabled_warning(caplog):
     """ROLE (CLIENT): While RBAC is disabled on the server, the role requests log its warning, once per client."""
     # a client of its own: another test may already have logged the warning with the shared one

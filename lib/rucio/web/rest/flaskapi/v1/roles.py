@@ -22,6 +22,7 @@ from rucio.common.exception import (
     AccessDenied,
     AccountNotFound,
     Duplicate,
+    ErrorLoadingPolicyPackage,
     InputValidationError,
     RoleAssignmentDisabled,
     RoleAssignmentNotFound,
@@ -29,6 +30,7 @@ from rucio.common.exception import (
     RoleLocked,
     RoleNotFound,
     RolePermissionNotFound,
+    RolePermissionsManaged,
     RoleReserved,
 )
 from rucio.common.utils import render_json
@@ -46,6 +48,8 @@ from rucio.gateway.role import (
     list_role_permissions,
     list_roles,
     set_account_role_dates,
+    sync_account_roles,
+    sync_roles_from_policy_package,
     update_role,
 )
 from rucio.web.rest.flaskapi.authenticated_bp import AuthenticatedBlueprint
@@ -112,6 +116,11 @@ class RoleList(ErrorHandlingMethodView):
                         type: boolean
                       locked:
                         description: "Whether the role can only be altered or deleted with `force`."
+                        type: boolean
+                      permissions_managed:
+                        description: |
+                          Whether the policy package manages the DID permissions of the role: it defines them and the role is
+                          not locked, so that a change made from within Rucio takes `force` and is reverted by the next synchronisation.
                         type: boolean
           401:
             description: "Invalid Auth Token"
@@ -463,7 +472,7 @@ class RolePermission(ErrorHandlingMethodView):
           401:
             description: "Invalid Auth Token"
           403:
-            description: "Not allowed to grant the permission, or the role is locked or reserved"
+            description: "Not allowed to grant the permission, or the role is locked or reserved, or the policy package manages its permissions, without force"
           404:
             description: "Role not found"
           409:
@@ -475,7 +484,7 @@ class RolePermission(ErrorHandlingMethodView):
         try:
             add_role_permission(role=role_name, permission_type=permission_type, parameters=_permission_parameters(parameters),
                                 issuer=request.environ['issuer'], force=force, vo=request.environ['vo'])
-        except (AccessDenied, RoleLocked, RoleReserved) as error:
+        except (AccessDenied, RoleLocked, RolePermissionsManaged, RoleReserved) as error:
             return generate_http_error_flask(403, error)
         except InputValidationError as error:
             return generate_http_error_flask(400, error)
@@ -536,7 +545,7 @@ class RolePermission(ErrorHandlingMethodView):
           401:
             description: "Invalid Auth Token"
           403:
-            description: "Not allowed to remove the permission, or the role is locked or reserved"
+            description: "Not allowed to remove the permission, or the role is locked or reserved, or the policy package manages its permissions, without force"
           404:
             description: "Role not found, or the role has no such permission"
         """
@@ -546,7 +555,7 @@ class RolePermission(ErrorHandlingMethodView):
         try:
             removed = delete_role_permission(role=role_name, permission_type=permission_type, parameters=_permission_parameters(parameters),
                                              issuer=request.environ['issuer'], force=force, vo=request.environ['vo'])
-        except (AccessDenied, RoleLocked, RoleReserved) as error:
+        except (AccessDenied, RoleLocked, RolePermissionsManaged, RoleReserved) as error:
             return generate_http_error_flask(403, error)
         except InputValidationError as error:
             return generate_http_error_flask(400, error)
@@ -892,6 +901,9 @@ class AccountRoles(ErrorHandlingMethodView):
                             type: string
                             format: date-time
                             nullable: true
+                          permissions_managed:
+                            description: "Whether the policy package manages the DID permissions of the role, as when listing the roles."
+                            type: boolean
                     permissions:
                       description: "With `detail`: the permissions of the roles, each with its `role`, as the permissions of a role are listed."
                       type: array
@@ -913,6 +925,72 @@ class AccountRoles(ErrorHandlingMethodView):
         # rendered through the API encoder, so that the dates of an assignment are
         # reported in Rucio's date format
         return Response(render_json(**roles), content_type='application/json')
+
+    def put(self, account: str) -> 'ResponseReturnValue':
+        """
+        ---
+        summary: Synchronise account roles
+        description: |
+          Synchronise the role assignments of an account with the roles supplied by an identity provider:
+          expired assignments and roles which are not supplied are removed, supplied roles are assigned
+          and their expiry dates updated. Roles which are not assignable are left untouched.
+          With `dry_run`, only report what would be done.
+        tags:
+          - Role
+        parameters:
+        - name: account
+          in: path
+          description: "The account identifier."
+          schema:
+            type: string
+          style: simple
+        requestBody:
+          content:
+            'application/json':
+              schema:
+                type: object
+                required:
+                - roles
+                properties:
+                  roles:
+                    description: "The roles supplied by the IdP: a list of role names and/or of {role, expires_at} objects, or an object mapping role name to expiry date."
+                    oneOf:
+                    - type: array
+                    - type: object
+                  dry_run:
+                    description: "Only report what the synchronisation would do."
+                    type: boolean
+                    default: false
+        responses:
+          200:
+            description: "The report of the synchronisation: what was (or would be) removed, added, updated, left unchanged, held back or ignored, the messages describing each step, and a summary."
+            content:
+              application/json:
+                schema:
+                  type: object
+          400:
+            description: "The roles are not in an accepted form."
+          401:
+            description: "Invalid Auth Token"
+          403:
+            description: "Not allowed to synchronise the roles of this account."
+          404:
+            description: "No account found."
+        """
+        parameters = json_parameters()
+        roles = param_get(parameters, 'roles')
+        dry_run = param_get_bool(parameters, 'dry_run', default=False)
+
+        try:
+            report = sync_account_roles(account=account, roles=roles, issuer=request.environ['issuer'], dry_run=dry_run, vo=request.environ['vo'])
+        except AccessDenied as error:
+            return generate_http_error_flask(403, error)
+        except InputValidationError as error:
+            return generate_http_error_flask(400, error)
+        except AccountNotFound as error:
+            return generate_http_error_flask(404, error)
+        # rendered through the API encoder, so that the dates are reported in Rucio's date format
+        return Response(render_json(**report), content_type='application/json')
 
 
 class ExpiredAccountRoles(ErrorHandlingMethodView):
@@ -958,6 +1036,55 @@ class ExpiredAccountRoles(ErrorHandlingMethodView):
         return Response(render_json(**report), content_type='application/json')
 
 
+class PolicyRoles(ErrorHandlingMethodView):
+    def put(self) -> 'ResponseReturnValue':
+        """
+        ---
+        summary: Synchronise the roles with the policy package
+        description: |
+          Bring the roles of the instance in line with the roles the policy package defines: create the roles it
+          defines which do not exist yet, update the description and the DID permissions it defines of the unlocked
+          ones, and delete the unlocked roles it does not define, with their permissions and assignments.
+          Locked and reserved roles are left untouched. With `dry_run`, only report what would be done.
+        tags:
+          - Role
+        requestBody:
+          content:
+            'application/json':
+              schema:
+                type: object
+                properties:
+                  dry_run:
+                    description: "Only report what the synchronisation would do."
+                    type: boolean
+                    default: false
+        responses:
+          200:
+            description: "The report of the synchronisation: the roles which were (or would be) created, updated, deleted, left unchanged, or left untouched because locked or reserved, the DID permissions granted, updated and removed, and a summary."
+            content:
+              application/json:
+                schema:
+                  type: object
+          401:
+            description: "Invalid Auth Token"
+          403:
+            description: "Not allowed to synchronise the roles with the policy package."
+          500:
+            description: "The policy package cannot be loaded, or defines invalid roles: nothing was changed."
+        """
+        parameters = json_parameters(optional=True)
+        dry_run = param_get_bool(parameters, 'dry_run', default=False)
+
+        try:
+            report = sync_roles_from_policy_package(issuer=request.environ['issuer'], dry_run=dry_run, vo=request.environ['vo'])
+        except AccessDenied as error:
+            return generate_http_error_flask(403, error)
+        except (ErrorLoadingPolicyPackage, InputValidationError) as error:
+            # a fault of the policy package, not of the request: report it as a server error
+            return generate_http_error_flask(500, error)
+        return Response(render_json(**report), content_type='application/json')
+
+
 def warn_if_rbac_disabled(response: Response) -> Response:
     """Log a warning and pass it on to the client whenever a role endpoint is called while RBAC is disabled: roles can still be managed, but grant nothing."""
     if not core_role.is_rbac_enabled():
@@ -970,6 +1097,7 @@ def blueprint() -> AuthenticatedBlueprint:
     bp = AuthenticatedBlueprint("roles", __name__, url_prefix="/roles")
     # a view per URL rule: the REST API documentation only takes one rule per view
     bp.add_url_rule("/", view_func=RoleList.as_view("role_list"), methods=[HTTPMethod.GET.value])
+    bp.add_url_rule("/", view_func=PolicyRoles.as_view("policy_roles"), methods=[HTTPMethod.PUT.value])
     bp.add_url_rule("/status", view_func=RBACStatus.as_view("rbac_status"), methods=[HTTPMethod.GET.value])
     bp.add_url_rule("/<role_name>", view_func=RoleList.as_view("role"), methods=[HTTPMethod.POST.value, HTTPMethod.PUT.value, HTTPMethod.DELETE.value])
     role_permissions_view = RolePermissions.as_view("role_permissions")
@@ -981,7 +1109,7 @@ def blueprint() -> AuthenticatedBlueprint:
     # a static path, matched before `/accounts/<account>`: a GET or PUT for an account named 'expired' still reaches the account view
     bp.add_url_rule("/accounts/expired", view_func=ExpiredAccountRoles.as_view("expired_account_roles"), methods=[HTTPMethod.DELETE.value])
     account_roles_view = AccountRoles.as_view("account_roles")
-    bp.add_url_rule("/accounts/<account>", view_func=account_roles_view, methods=[HTTPMethod.GET.value])
+    bp.add_url_rule("/accounts/<account>", view_func=account_roles_view, methods=[HTTPMethod.GET.value, HTTPMethod.PUT.value])
     bp.after_request(response_headers)
     bp.after_request(warn_if_rbac_disabled)
     return bp

@@ -50,7 +50,7 @@ def add_role(
     :param issuer: The account issuing the command.
     :param description: An optional description of the role. An empty description is stored as NULL.
     :param assignable: Whether an identity provider may assign this role to, or take it away from, an account.
-    :param locked: Whether the role is locked, which prevents it from being altered or deleted without `force`.
+    :param locked: Whether the role is locked, which prevents a policy package from altering or deleting it.
     :param vo: The VO of the issuing account.
     """
     with db_session(DatabaseOperationType.WRITE) as session:
@@ -258,6 +258,27 @@ def set_account_role_dates(
         return core_role.set_account_role_dates(account=InternalAccount(account, vo=vo), role=role, activates_at=activates_at, expires_at=expires_at, session=session)
 
 
+def sync_account_roles(account: str, roles: Any, issuer: str, dry_run: bool = False, vo: str = DEFAULT_VO) -> dict[str, Any]:
+    """
+    Synchronize an account's role assignments with the roles supplied by an IdP.
+
+    :param account: The account whose role assignments are synchronised.
+    :param roles: The roles supplied by the IdP, as a list of role names and/or of
+                  {'role': ..., 'expires_at': ...} entries, or as a mapping of role name to expiry date.
+    :param issuer: The account issuing the command.
+    :param dry_run: Only report what the synchronisation would do, without writing to the database.
+    :param vo: The VO of the issuing account.
+    :returns: The report of the synchronisation, see :func:`rucio.core.role._new_sync_report`.
+    """
+    operation = DatabaseOperationType.READ if dry_run else DatabaseOperationType.WRITE
+    with db_session(operation) as session:
+        auth_result = has_permission(issuer=issuer, vo=vo, action='sync_account_roles', kwargs={'account': account}, session=session)
+        if not auth_result.allowed:
+            raise AccessDenied('Account %s does not have permission to synchronise the roles of account %s.' % (issuer, account))
+
+        return core_role.sync_account_roles_from_idp(account=InternalAccount(account, vo=vo), roles=roles, dry_run=dry_run, session=session)
+
+
 def clean_expired_account_roles(issuer: str, dry_run: bool = False, vo: str = DEFAULT_VO) -> dict[str, Any]:
     """
     Remove the expired role assignments of every account.
@@ -274,6 +295,24 @@ def clean_expired_account_roles(issuer: str, dry_run: bool = False, vo: str = DE
             raise AccessDenied('Account %s does not have permission to clean the expired role assignments.' % issuer)
 
         return core_role.clean_expired_account_roles(dry_run=dry_run, session=session)
+
+
+def sync_roles_from_policy_package(issuer: str, dry_run: bool = False, vo: str = DEFAULT_VO) -> dict[str, Any]:
+    """
+    Synchronise the roles of Rucio with the roles defined by the policy package.
+
+    :param issuer: The account issuing the command.
+    :param dry_run: Only report what the synchronisation would do, without writing to the database.
+    :param vo: The VO of the issuing account.
+    :returns: The report of the synchronisation, see :func:`rucio.core.role.sync_roles_from_policy_package`.
+    """
+    operation = DatabaseOperationType.READ if dry_run else DatabaseOperationType.WRITE
+    with db_session(operation) as session:
+        auth_result = has_permission(issuer=issuer, vo=vo, action='sync_roles_from_policy_package', kwargs={}, session=session)
+        if not auth_result.allowed:
+            raise AccessDenied('Account %s does not have permission to synchronise the roles with the policy package.' % issuer)
+
+        return core_role.sync_roles_from_policy_package(dry_run=dry_run, session=session)
 
 
 def list_role_permissions(role: str, issuer: str, vo: str = DEFAULT_VO) -> list[dict[str, str]]:

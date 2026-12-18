@@ -73,8 +73,9 @@ class RoleClient(BaseClient):
         Returns
         -------
             A list of dictionaries, one per role, with the keys `role`, `description`,
-            `assignable`, `locked` and `reserved`. `description` is None for roles
-            without a description.
+            `assignable`, `locked`, `reserved` and `permissions_managed`. `description` is None
+            for roles without a description. `permissions_managed` tells whether the policy package manages the DID
+            permissions of the role, which a change from within Rucio does not outlast.
         """
         url = build_url(choice(self.list_hosts), path=f"{self.ROLES_BASEURL}/")
         response = self._send_request(url, method=HTTPMethod.GET)
@@ -107,7 +108,7 @@ class RoleClient(BaseClient):
         assignable :
             Whether an identity provider may assign this role to, or take it away from, an account.
         locked :
-            Whether the role is locked, which prevents it from being altered or deleted without `force`.
+            Whether the role is locked, which prevents a policy package from altering or deleting it.
         """
         url = build_url(choice(self.list_hosts), path=f"{self.ROLES_BASEURL}/{quote_plus(role)}")
         data = render_json(description=description, assignable=assignable, locked=locked)
@@ -348,6 +349,36 @@ class RoleClient(BaseClient):
             exc_cls, exc_msg = self._get_exception(headers=response.headers, status_code=response.status_code, data=response.content)
             raise exc_cls(exc_msg)
 
+    def sync_account_roles(self, account: str, roles: Any, dry_run: bool = False) -> dict[str, Any]:
+        """
+        Synchronize the role assignments of an account with the roles supplied by an identity provider.
+
+        Expired assignments and roles which are not supplied are removed, supplied roles are assigned
+        and their expiry dates updated. Roles which are not assignable are left untouched.
+
+        Parameters
+        ----------
+        account :
+            The account whose role assignments are synchronised.
+        roles :
+            The roles supplied by the IdP: a list of role names and/or of {'role': ..., 'expires_at': ...}
+            dictionaries, or a dictionary mapping role name to expiry date.
+        dry_run :
+            Only report what the synchronisation would do, without changing anything.
+
+        Returns
+        -------
+            The report of the synchronisation: the roles supplied and currently held, what was (or would be)
+            removed, added, updated, left unchanged, held back or ignored, the messages describing each step,
+            and a one-line summary.
+        """
+        url = build_url(choice(self.list_hosts), path=f"{self.ROLES_BASEURL}/accounts/{quote_plus(account)}")
+        response = self._send_request(url, method=HTTPMethod.PUT, data=render_json(roles=roles, dry_run=dry_run))
+        if response.status_code == codes.ok:
+            return response.json()
+        exc_cls, exc_msg = self._get_exception(headers=response.headers, status_code=response.status_code, data=response.content)
+        raise exc_cls(exc_msg)
+
     def clean_expired_account_roles(self, dry_run: bool = False) -> dict[str, Any]:
         """
         Remove the expired role assignments of every account, whatever the role.
@@ -364,6 +395,32 @@ class RoleClient(BaseClient):
         """
         url = build_url(choice(self.list_hosts), path=f"{self.ROLES_BASEURL}/accounts/expired")
         response = self._send_request(url, method=HTTPMethod.DELETE, data=render_json(dry_run=dry_run))
+        if response.status_code == codes.ok:
+            return response.json()
+        exc_cls, exc_msg = self._get_exception(headers=response.headers, status_code=response.status_code, data=response.content)
+        raise exc_cls(exc_msg)
+
+    def sync_roles_from_policy_package(self, dry_run: bool = False) -> dict[str, Any]:
+        """
+        Synchronize the roles of the instance with the roles defined by the policy package.
+
+        The roles the policy package defines are created, or their description and DID permissions updated if
+        they are unlocked; the unlocked roles it does not define are deleted, with their permissions and
+        assignments. Locked and reserved roles are left untouched.
+
+        Parameters
+        ----------
+        dry_run :
+            Only report what the synchronisation would do, without changing anything.
+
+        Returns
+        -------
+            The report of the synchronisation: the roles which were (or would be) created, updated, deleted,
+            left unchanged, or left untouched because locked or reserved, the DID permissions granted, updated
+            and removed, and a one-line summary.
+        """
+        url = build_url(choice(self.list_hosts), path=f"{self.ROLES_BASEURL}/")
+        response = self._send_request(url, method=HTTPMethod.PUT, data=render_json(dry_run=dry_run))
         if response.status_code == codes.ok:
             return response.json()
         exc_cls, exc_msg = self._get_exception(headers=response.headers, status_code=response.status_code, data=response.content)
