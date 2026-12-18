@@ -132,6 +132,18 @@ def has_permission(issuer: "InternalAccount", action: str, kwargs: dict[str, Any
             'delete_metadata': perm_delete_metadata,
             'list_account_roles': perm_list_account_roles,
             'list_role_permissions': perm_list_role_permissions,
+            'list_roles': perm_default,
+            'add_role': perm_default,
+            'update_role': perm_default,
+            'delete_role': perm_default,
+            'list_role_accounts': perm_default,
+            'add_account_role': perm_default,
+            'delete_account_role': perm_default,
+            'set_account_role_activates_at': perm_default,
+            'set_account_role_expires_at': perm_default,
+            'clean_expired_account_roles': perm_default,
+            'add_role_permission': perm_default,
+            'delete_role_permission': perm_default,
             'list_dids': perm_read_data,
             'list_parent_dids': perm_read_data,
             'get_did': perm_read_data,
@@ -166,17 +178,12 @@ def _is_root(issuer) -> bool:
 
 def _use_roles() -> bool:
     """
-    Checks if RBAC is enabled. Every role check of this policy is guarded by it, so that without RBAC this policy
-    behaves as it does in standard Rucio.
-
-    RBAC cannot be enabled yet, whatever the configuration (see :func:`rucio.core.role.is_rbac_enabled`): the
-    gateway does not check nor filter the DIDs by the DID permissions of roles yet, so that enabling it would only
-    change the behaviour of the DID write actions without letting roles grant anything consistently. A policy package
-    must not enable it either.
+    Checks if RBAC is enabled, see :func:`rucio.core.role.is_rbac_enabled`. Every role check of this policy
+    is guarded by it, so that without RBAC this policy behaves as it does in standard Rucio.
 
     :returns: True if roles grant permissions, otherwise False
     """
-    return False
+    return role_core.is_rbac_enabled()
 
 
 def _is_admin(issuer: "InternalAccount", session: "Session") -> bool:
