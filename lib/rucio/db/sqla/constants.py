@@ -239,6 +239,7 @@ class RolePermissionType(Enum):
     """
     The types of the permissions a role can be granted, each stored in its own `role_<type>_permission_map` table(s).
 
-    DID grants operations on DIDs, their data and their metadata.
+    DID grants operations on DIDs, their data and their metadata, LIMIT the bytes an account may use on RSEs.
     """
     DID = 'did'
+    LIMIT = 'limit'
